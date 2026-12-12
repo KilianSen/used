@@ -7,6 +7,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/KilianSen/used/internal/config"
@@ -174,6 +175,9 @@ func invokingUserConfigDir() string {
 func adminHint(cmd string) string {
 	if runtime.GOOS == "windows" {
 		return "the system install needs an elevated prompt: run `" + cmd + "` as Administrator"
+	}
+	if exe, err := os.Executable(); err == nil { // sudo may not search ~/.local/bin
+		cmd = strings.Replace(cmd, "used", exe, 1)
 	}
 	return "the system install needs root: run `sudo " + cmd + "`"
 }

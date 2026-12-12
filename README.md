@@ -21,8 +21,8 @@ To run from boot, before anyone logs in (e.g. machines woken by Wake-on-LAN),
 install the system service instead (admin/root; replaces the per-user one):
 
 ```sh
-sudo used install --system      # macOS / Linux
-used install --system           # Windows, from an elevated prompt
+sudo "$(command -v used)" install --system   # macOS / Linux (sudo may not search ~/.local/bin)
+used install --system                        # Windows, from an elevated prompt
 ```
 
 The service starts a small `used agent` in every login session, which sees
