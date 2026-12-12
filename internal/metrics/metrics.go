@@ -96,7 +96,7 @@ func NewCollector(absolute bool) *Collector {
 
 // Collect samples the machine. owner may be nil when there are no workloads.
 func (c *Collector) Collect(owner OwnerFunc) Sample {
-	s := Sample{CPUs: runtime.NumCPU()}
+	s := Sample{CPUs: c.cpus()}
 	if pct, err := cpu.Percent(0, false); err == nil && len(pct) > 0 {
 		s.Total.CPU = round1(pct[0])
 	}
@@ -111,10 +111,7 @@ func (c *Collector) Collect(owner OwnerFunc) Sample {
 	}
 	gpus, gpuPID := c.gpu.read()
 	s.GPUs, s.Total.GPU = gpus, round1(meanUtil(gpus))
-	s.Attribution.GPU = "none"
-	if gpuPID != nil {
-		s.Attribution.GPU = "exact"
-	}
+	s.Attribution.GPU = attribution(gpus, gpuPID != nil)
 	if owner != nil && s.MemTotal > 0 {
 		s.Workload = c.workload(owner, float64(s.MemTotal), gpuPID, len(gpus))
 	}
@@ -128,6 +125,15 @@ func (c *Collector) Collect(owner OwnerFunc) Sample {
 		c.addAbsolute(&s, usedBytes, gpus)
 	}
 	return s
+}
+
+// cpus is the machine's logical CPU count, the base of every CPU percentage
+// (the machine-wide one comes from the OS and ignores process affinity).
+func (c *Collector) cpus() int {
+	if c.static.CPUThreads > 0 {
+		return c.static.CPUThreads
+	}
+	return runtime.NumCPU()
 }
 
 func (c *Collector) capacity(memTotal uint64, gpus []GPU) Capacity {
@@ -190,7 +196,7 @@ func (c *Collector) workload(owner OwnerFunc, memTotal float64, gpuPID map[int]f
 		if t, err := p.Times(); err == nil {
 			cur[pid] = t.User + t.System
 			if prev, seen := c.prevCPU[pid]; seen && !first && elapsed > 0 {
-				b.CPU += (cur[pid] - prev) / elapsed / float64(runtime.NumCPU()) * 100
+				b.CPU += (cur[pid] - prev) / elapsed / float64(c.cpus()) * 100
 			}
 		}
 		if mi, err := p.MemoryInfo(); err == nil {
@@ -212,6 +218,25 @@ func (c *Collector) workload(owner OwnerFunc, memTotal float64, gpuPID map[int]f
 	}
 	w.CPU, w.GPU, w.MemUsed = round1(w.CPU), round1(min(100, w.GPU)), round3(w.MemUsed)
 	return w
+}
+
+// attribution: "exact" when every GPU's load is split by process, "partial"
+// when only some are (e.g. NVIDIA next to AMD/Intel on Linux: the others'
+// load all counts as user), "none" when none are.
+func attribution(gpus []GPU, perPID bool) string {
+	n := 0
+	for _, g := range gpus {
+		if g.perPID {
+			n++
+		}
+	}
+	switch {
+	case !perPID || n == 0:
+		return "none"
+	case n < len(gpus):
+		return "partial"
+	}
+	return "exact"
 }
 
 func round1(f float64) float64 { return float64(int64(f*10+0.5)) / 10 }

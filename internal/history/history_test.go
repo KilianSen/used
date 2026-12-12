@@ -1,6 +1,9 @@
 package history
 
 import (
+	"bytes"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -111,5 +114,67 @@ func TestRecordClockStepBack(t *testing.T) {
 	r := l.Query(at(0), at(20))
 	if !r.Used || !r.FirstUsedAt.Equal(at(10)) || r.UsedSeconds != 600 {
 		t.Fatalf("out-of-order transition: %+v", r)
+	}
+}
+
+func writeFile(path string, data []byte) error { return os.WriteFile(path, data, 0o644) }
+
+func TestPersistAcrossRestarts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	l, err := Open(path, 0, at(0), writeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Record(Transition{At: at(0), To: presence.Unused})
+	l.Record(Transition{At: at(30), From: presence.Unused, To: presence.Active})
+	l.Record(Transition{At: at(35), From: presence.Active, To: presence.Unused})
+	l.Alive(at(40))
+	l.Close()
+
+	// `used update`: back after a few seconds. Bridged, still complete.
+	l, err = Open(path, 0, at(40.1), writeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Record(Transition{At: at(40.1), To: presence.Unused})
+	if r := l.Query(at(0), at(50)); !r.Complete || !r.Used || r.UsedSeconds != 300 {
+		t.Fatalf("after a short restart: %+v", r)
+	}
+	l.Alive(at(50))
+	l.Close()
+
+	// Stopped for an hour (crash, stopped service): that hour is unknown.
+	l, err = Open(path, 0, at(110), writeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Record(Transition{At: at(110), To: presence.Unused})
+	if r := l.Query(at(45), at(120)); r.Complete {
+		t.Fatalf("window over the absence must be incomplete: %+v", r)
+	}
+	if r := l.Query(at(111), at(120)); !r.Complete || r.Used {
+		t.Fatalf("window after restart: %+v", r)
+	}
+	l.Close()
+}
+
+func TestPersistCompacts(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	l, err := Open(path, 3, at(0), writeFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 20 {
+		l.Record(Transition{At: at(float64(i)), To: presence.Unused})
+	}
+	l.Close()
+	b, _ := os.ReadFile(path)
+	if n := bytes.Count(b, []byte("\n")); n > 7 {
+		t.Fatalf("file not compacted: %d lines", n)
+	}
+	l, _ = Open(path, 3, at(19.5), writeFile)
+	defer l.Close()
+	if r := l.Query(time.Time{}, at(20)); !r.CoveredFrom.Equal(at(17)) {
+		t.Fatalf("kept the wrong transitions: covered from %v", r.CoveredFrom)
 	}
 }

@@ -24,12 +24,18 @@ type Config struct {
 func Show(title, body string) error { return show(title, body) }
 
 type Sink struct {
-	cfg Config
-	log *slog.Logger
+	cfg  Config
+	log  *slog.Logger
+	show func(title, body string) error
 }
 
-func NewSink(cfg Config, log *slog.Logger) *Sink {
-	return &Sink{cfg: cfg, log: log.With("sink", "notify")}
+// NewSink: to shows each notification; nil = this machine's desktop. The
+// system daemon has no desktop and hands them to the session agents.
+func NewSink(cfg Config, log *slog.Logger, to func(title, body string) error) *Sink {
+	if to == nil {
+		to = show
+	}
+	return &Sink{cfg: cfg, log: log.With("sink", "notify"), show: to}
 }
 
 func (s *Sink) Run(ctx context.Context, events <-chan bus.Msg) {
@@ -49,7 +55,7 @@ func (s *Sink) Run(ctx context.Context, events <-chan bus.Msg) {
 			if !ok {
 				continue
 			}
-			if err := show(title, body); err != nil && !failed {
+			if err := s.show(title, body); err != nil && !failed {
 				s.log.Warn("notification failed (further failures not logged)", "err", err)
 				failed = true
 			}

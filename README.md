@@ -18,28 +18,47 @@ irm https://raw.githubusercontent.com/KilianSen/used/master/install.ps1 | iex   
 ```
 
 To run from boot, before anyone logs in (e.g. machines woken by Wake-on-LAN),
-install the system service instead (admin/root; replaces the per-user one):
+install the system service instead (admin/root):
 
 ```sh
 sudo "$(command -v used)" install --system   # macOS / Linux (sudo may not search ~/.local/bin)
 used install --system                        # Windows, from an elevated prompt
 ```
 
+It copies the binary to `/usr/local/bin` or `%ProgramFiles%\used`, and your
+config and machine ID to the system dir (`/etc/used`,
+`/Library/Application Support/used`, `%ProgramData%\used`), and removes your
+per-user install (a leftover one just steps aside). `used uninstall
+--system` removes the service and keeps the system dir.
+
 The service starts a small `used agent` in every login session, which sees
-input, lock, fullscreen and audio there. Reading the state is open to every
-local user; registering workloads needs admin/root or the token in the
-system dir (`used config` prints it), unless you set
-`[workloads] allow_user_leases = true`. A scheduler that wakes the machine,
-runs a job with `used exec` and powers it off unless someone came by:
+input, lock, fullscreen and audio there (Windows: started by the service;
+Linux: XDG autostart, from the next login; macOS: a LaunchAgent). Reading the
+state is open to every local user; a hold or release works from any login
+session; registering workloads needs admin/root or the token in the system
+dir (`used config` prints its path), unless you set
+`[workloads] allow_user_leases = true`.
+
+A scheduler that wakes the machine, runs a job with `used exec` and powers it
+off unless someone came by (run as root/admin, so the job is registered):
 
 ```sh
+WOKE_AT=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 used exec --tag nightly -- ./job.sh
 used history --since "$WOKE_AT" --exit-code && shutdown -h now   # 0 = nobody used it
 ```
 
+`--exit-code` exits 0 only if the daemon's history covers the whole window
+and nobody was active or present; 3 means used, 4 unknown (e.g. the daemon
+restarted in between), 1 no daemon.
+
 Update: `used update` (or `used update --check`). It fetches the latest
-release, verifies its checksum, swaps the binary and restarts the daemon if
-`used install` set it up. `--version v0.2.0` pins or rolls back.
+release, verifies its checksum, swaps the binary (the system one for a
+system install, which needs admin/root) and restarts the daemon; session
+agents restart themselves. `--version v0.3.0` pins or rolls back.
+Upgrading a Linux system install from v0.3.0: after `used update`, run
+`sudo /usr/local/bin/used install --system` once, so agents start via XDG
+autostart.
 
 Or from source:
 
@@ -55,7 +74,13 @@ go build -o used ./cmd/used && ./used install
 ./used tray              # menu-bar / tray icon with hold and release
 ```
 
-To publish to MQTT (and show up in Home Assistant), add to the config:
+Config: `used config` prints the paths and the effective config. The
+per-user daemon reads `~/.config/used/config.toml` (macOS
+`~/Library/Application Support/used`, Windows `%AppData%\used`), the system
+service `config.toml` in the system dir. Changes apply after a restart;
+unknown keys are an error.
+
+To publish to MQTT (and show up in Home Assistant), add:
 
 ```toml
 [mqtt]
@@ -64,10 +89,16 @@ password      = "env:USED_MQTT_PASSWORD"
 homeassistant = true
 ```
 
+`used/<hostname>/state` then holds `active`, `present` or `unused` (retained),
+`used/<hostname>/status` the latest full payload.
+
+Every payload reports load as fractions of the machine plus its capacity
+(CPU threads and cores, RAM, swap, VRAM). `[report] absolute = true` adds the
+load in machine units too (`cpu_cores`, `mem_bytes`, `gpu_mem_bytes`).
+
 Desktop notifications (workload started here, welcome back, holds) are
-`[notify] enabled = true`.
+`[notify] enabled = true`. With the system service they appear in every
+session through its agent.
 
-`used/<hostname>/state` then holds `active`, `present` or `unused` (retained).
-
-Config lives at `used config` (path printed). See [DESIGN.md](DESIGN.md) for
-the model, payload schema and roadmap.
+See [DESIGN.md](DESIGN.md) for the model, architecture, payload, API,
+config reference and what is not built yet.

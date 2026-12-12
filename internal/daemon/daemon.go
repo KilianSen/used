@@ -10,6 +10,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
@@ -25,6 +26,7 @@ import (
 	"github.com/KilianSen/used/internal/notify"
 	"github.com/KilianSen/used/internal/presence"
 	"github.com/KilianSen/used/internal/sense"
+	"github.com/KilianSen/used/internal/sysdir"
 	"github.com/KilianSen/used/internal/webhook"
 	"github.com/KilianSen/used/internal/workload"
 )
@@ -72,14 +74,54 @@ type Daemon struct {
 	machine MachineInfo
 	seq     atomic.Uint64
 
-	token     string               // system daemon: API token (see access.go)
-	spawnLast map[string]time.Time // Windows: when we last started an agent per session
-	spawnOff  bool
+	token      string // system daemon: API token (see access.go)
+	agentsMu   sync.Mutex
+	agentConns map[*agentConn]bool  // connected agents (system daemon)
+	spawnLast  map[string]time.Time // Windows: when we last started an agent per session
+	spawnOff   bool
 
 	mu   sync.RWMutex
 	last Snapshot
 	smp  metrics.Sample
 	stop context.CancelFunc
+}
+
+// openHistory loads the history kept on disk (system dir, or the user's
+// config dir), so it survives restarts; on error it stays in memory.
+func openHistory(cfg config.Config, log *slog.Logger) *history.Log {
+	path, write := "", sysdir.Write
+	if cfg.System {
+		path = filepath.Join(config.SystemDir(), "history.jsonl")
+	} else if dir, err := os.UserConfigDir(); err == nil {
+		path = filepath.Join(dir, "used", "history.jsonl")
+		write = func(p string, b []byte) error {
+			if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+				return err
+			}
+			return os.WriteFile(p, b, 0o644)
+		}
+	}
+	if path != "" {
+		l, err := history.Open(path, history.DefaultMax, time.Now(), write)
+		if err == nil {
+			return l
+		}
+		log.Warn("history kept in memory only", "path", path, "err", err)
+	}
+	return history.New(history.DefaultMax)
+}
+
+// SystemRunning reports whether the system daemon answers (served by
+// root/SYSTEM). A per-user daemon gives way to it.
+func SystemRunning() bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	c, err := ipc.DialSystem(ctx, config.SystemSocket())
+	if err != nil {
+		return false
+	}
+	c.Close()
+	return true
 }
 
 // Build wires an engine from config. Shared by the daemon and one-shot CLI.
@@ -119,7 +161,7 @@ func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
 	host, _ := os.Hostname()
 	return &Daemon{
 		cfg: cfg, log: log, engine: engine, reg: reg,
-		metrics: metrics.NewCollector(cfg.Report.Absolute), bus: bus.New(), hist: history.New(history.DefaultMax),
+		metrics: metrics.NewCollector(cfg.Report.Absolute), bus: bus.New(), hist: openHistory(cfg, log),
 		machine: MachineInfo{ID: cfg.MachineID(), Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH, Labels: cfg.Report.Labels},
 	}, nil
 }
@@ -167,7 +209,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 		sinks = append(sinks, s)
 	}
 	if d.cfg.Notify.Enabled {
-		sinks = append(sinks, notify.NewSink(d.cfg.Notify, d.log))
+		var to func(string, string) error
+		if d.cfg.System {
+			to = d.notifyAgents // the service has no desktop of its own
+		}
+		sinks = append(sinks, notify.NewSink(d.cfg.Notify, d.log, to))
 	}
 	var wg sync.WaitGroup
 	defer func() { d.stop(); wg.Wait() }() // let sinks say goodbye (MQTT: offline)
@@ -185,6 +231,11 @@ func (d *Daemon) Run(ctx context.Context) error {
 	tick := time.NewTicker(time.Second)
 	beat := time.NewTicker(d.cfg.Report.Heartbeat)
 	agents := time.NewTicker(5 * time.Second)
+	alive := time.NewTicker(time.Minute)
+	defer alive.Stop()
+	defer func() { d.hist.Alive(time.Now()); d.hist.Close() }()
+	d.hist.Alive(time.Now())
+	started := time.Now()
 	defer tick.Stop()
 	defer beat.Stop()
 	defer agents.Stop()
@@ -195,9 +246,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-alive.C:
+			d.hist.Alive(time.Now())
 		case <-agents.C:
 			if d.cfg.System {
 				d.spawnAgents()
+			} else if time.Since(started) > 30*time.Second && SystemRunning() {
+				d.log.Info("the system daemon is running now; this per-user daemon exits")
+				return nil
 			}
 		case <-tick.C:
 			d.step()

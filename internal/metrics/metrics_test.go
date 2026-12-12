@@ -46,3 +46,21 @@ func TestCollectReportsCapacity(t *testing.T) {
 	}{s.Capacity, s.Total})
 	t.Logf("%s", out)
 }
+
+func TestAttribution(t *testing.T) {
+	nv, amd := GPU{perPID: true}, GPU{}
+	for _, c := range []struct {
+		gpus   []GPU
+		perPID bool
+		want   string
+	}{
+		{[]GPU{nv}, true, "exact"},
+		{[]GPU{nv, amd}, true, "partial"},
+		{[]GPU{amd}, false, "none"},
+		{nil, false, "none"},
+	} {
+		if got := attribution(c.gpus, c.perPID); got != c.want {
+			t.Errorf("%v: %s, want %s", c.gpus, got, c.want)
+		}
+	}
+}

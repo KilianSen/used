@@ -7,6 +7,8 @@ type GPU struct {
 	MemUsed  uint64  `json:"mem_used,omitempty"`  // bytes (shared memory on unified-memory Macs)
 	MemTotal uint64  `json:"mem_total,omitempty"` // bytes, when known
 	TempC    float64 `json:"temp_c,omitempty"`
+
+	perPID bool // the reader attributes this GPU's load to processes
 }
 
 // gpuReader is implemented per OS. perPID maps PID → percent of one GPU it

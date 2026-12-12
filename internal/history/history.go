@@ -2,18 +2,32 @@
 // "was this machine used between T and now?" — e.g. a scheduler that woke a
 // machine, ran a job and now decides whether it may power it off.
 //
-// The log lives in memory: it covers the time since the daemon started, up
-// to a bounded number of transitions. Report.Complete says whether it covers
-// the whole window asked about; use before the daemon started is unknown.
+// The log is bounded and, opened with Open, kept on disk, so it survives
+// daemon restarts (`used update`). While the daemon is away the state is
+// unknown: a gap longer than GapTolerance is recorded as such, and a window
+// overlapping it is reported incomplete. Report.Complete says whether the
+// log covers the whole window asked about.
 package history
 
 import (
+	"bytes"
+	"encoding/json"
 	"fmt"
+	"os"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/KilianSen/used/internal/presence"
 )
+
+// Unknown marks time the daemon wasn't watching (it was stopped or crashed).
+const Unknown presence.State = "unknown"
+
+// GapTolerance: a daemon restart shorter than this (an update) is bridged;
+// a longer absence is recorded as Unknown.
+const GapTolerance = 2 * time.Minute
 
 // DefaultMax bounds the log. Transitions are rare (a few dozen a day), so
 // this covers weeks; when it fills, the oldest are dropped.
@@ -47,6 +61,13 @@ type Log struct {
 	mu    sync.Mutex
 	max   int
 	items []Transition
+
+	// Persistence (Open): transitions are appended to path as JSON lines;
+	// alive holds the last time the daemon was known to run.
+	path, alive string
+	file        *os.File
+	lines       int
+	write       func(path string, data []byte) error
 }
 
 func New(max int) *Log {
@@ -54,6 +75,79 @@ func New(max int) *Log {
 		max = DefaultMax
 	}
 	return &Log{max: max}
+}
+
+// Open loads the log kept at path (JSON lines) and keeps appending to it.
+// write creates files with the right permissions (atomically). A previous
+// run's absence longer than GapTolerance, up to now, is recorded as Unknown.
+func Open(path string, max int, now time.Time, write func(path string, data []byte) error) (*Log, error) {
+	l := New(max)
+	l.path, l.alive, l.write = path, path+".alive", write
+	if b, err := os.ReadFile(path); err == nil {
+		for _, line := range bytes.Split(b, []byte("\n")) {
+			var t Transition
+			if len(bytes.TrimSpace(line)) > 0 && json.Unmarshal(line, &t) == nil {
+				l.items = append(l.items, t)
+			}
+		}
+		if len(l.items) > l.max {
+			l.items = slices.Clone(l.items[len(l.items)-l.max:])
+		}
+	}
+	if n := len(l.items); n > 0 {
+		last := l.items[n-1].At
+		if b, err := os.ReadFile(l.alive); err == nil {
+			if t, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(string(b))); err == nil && t.After(last) {
+				last = t
+			}
+		}
+		if now.Sub(last) > GapTolerance && l.items[n-1].To != Unknown {
+			l.items = append(l.items, Transition{At: last.UTC(), From: l.items[n-1].To, To: Unknown, Reasons: []string{"daemon_stopped"}})
+		}
+	}
+	if err := l.compact(); err != nil {
+		return nil, err
+	}
+	return l, nil
+}
+
+// compact rewrites the file with the kept items and reopens it for append.
+func (l *Log) compact() error {
+	var buf bytes.Buffer
+	for _, t := range l.items {
+		b, _ := json.Marshal(t)
+		buf.Write(append(b, '\n'))
+	}
+	if l.file != nil {
+		l.file.Close()
+	}
+	if err := l.write(l.path, buf.Bytes()); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(l.path, os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		return err
+	}
+	l.file, l.lines = f, len(l.items)
+	return nil
+}
+
+// Alive records that the daemon is running now (call it every minute and
+// at exit): the next start measures its absence from here.
+func (l *Log) Alive(now time.Time) {
+	if l.write != nil {
+		_ = l.write(l.alive, []byte(now.UTC().Format(time.RFC3339Nano)+"\n"))
+	}
+}
+
+// Close flushes and closes the file.
+func (l *Log) Close() {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.file != nil {
+		l.file.Close()
+		l.file = nil
+	}
 }
 
 // Record appends a transition. Times are wall-clock: if the clock stepped
@@ -72,6 +166,13 @@ func (l *Log) Record(t Transition) {
 		l.items = l.items[:len(l.items)-1]
 	}
 	l.items = append(l.items, t)
+	if l.file != nil {
+		b, _ := json.Marshal(t)
+		_, _ = l.file.Write(append(b, '\n'))
+		if l.lines++; l.lines > 2*l.max {
+			_ = l.compact()
+		}
+	}
 }
 
 // Query reports on [since, now]. A zero since means "as far back as known".
@@ -122,7 +223,11 @@ func (l *Log) Query(since, now time.Time) Report {
 	var used time.Duration
 	segStart := start
 	span := func(end time.Time) {
-		if cur == "" || cur == presence.Unused {
+		if cur == Unknown && end.After(segStart) {
+			r.Complete = false // the daemon wasn't watching for part of the window
+			return
+		}
+		if cur == "" || cur == presence.Unused || cur == Unknown {
 			return
 		}
 		r.Used = true

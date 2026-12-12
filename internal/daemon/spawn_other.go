@@ -2,6 +2,6 @@
 
 package daemon
 
-// spawnAgents: on Linux and macOS the session manager starts agents (a
-// global systemd user unit / a LaunchAgent) and restarts them.
+// spawnAgents: on Linux and macOS the desktop starts agents at login (XDG
+// autostart / a LaunchAgent, which also restarts a crashed one).
 func (d *Daemon) spawnAgents() {}

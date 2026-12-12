@@ -14,7 +14,9 @@ import (
 	"log/slog"
 	"math/rand/v2"
 	"net/http"
+	"slices"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/KilianSen/used/internal/bus"
@@ -54,22 +56,88 @@ func New(cfg Config, log *slog.Logger) (*Sender, error) {
 	return s, nil
 }
 
+// queueMax bounds the events waiting for a failing endpoint.
+const queueMax = 1024
+
 // Run delivers events in order until ctx ends. A failing endpoint is retried
-// with backoff; events arriving meanwhile wait in the subscription buffer.
+// with backoff; events arriving meanwhile wait in a queue that, when full,
+// drops the oldest heartbeat first (the next one carries the same state):
+// state changes, workload and override events are kept.
 func (s *Sender) Run(ctx context.Context, events <-chan bus.Msg) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case m, ok := <-events:
-			if !ok {
+	q := &queue{max: queueMax}
+	wake := make(chan struct{}, 1)
+	go func() { // take events off the bus at once, so it never drops them
+		for {
+			select {
+			case <-ctx.Done():
 				return
-			}
-			if bus.Wants(s.cfg.Events, m.Type) {
-				s.deliver(ctx, m)
+			case m, ok := <-events:
+				if !ok {
+					return
+				}
+				if !bus.Wants(s.cfg.Events, m.Type) {
+					continue
+				}
+				if dropped, ok := q.push(m); ok {
+					s.log.Warn("queue full, dropped an event", "event", dropped.Type)
+				}
+				select {
+				case wake <- struct{}{}:
+				default:
+				}
 			}
 		}
+	}()
+	for {
+		m, ok := q.pop()
+		if !ok {
+			select {
+			case <-ctx.Done():
+				return
+			case <-wake:
+			}
+			continue
+		}
+		s.deliver(ctx, m)
+		if ctx.Err() != nil {
+			return
+		}
 	}
+}
+
+// queue is a FIFO that, past max, drops the oldest heartbeat (or, with
+// none queued, the oldest event).
+type queue struct {
+	mu    sync.Mutex
+	items []bus.Msg
+	max   int
+}
+
+func (q *queue) push(m bus.Msg) (dropped bus.Msg, did bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	q.items = append(q.items, m)
+	if len(q.items) <= q.max {
+		return bus.Msg{}, false
+	}
+	i := slices.IndexFunc(q.items, func(m bus.Msg) bool { return m.Type == "heartbeat" })
+	if i < 0 {
+		i = 0
+	}
+	dropped = q.items[i]
+	q.items = slices.Delete(q.items, i, i+1)
+	return dropped, true
+}
+
+func (q *queue) pop() (bus.Msg, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	if len(q.items) == 0 {
+		return bus.Msg{}, false
+	}
+	m := q.items[0]
+	q.items = q.items[1:]
+	return m, true
 }
 
 func (s *Sender) deliver(ctx context.Context, m bus.Msg) {
