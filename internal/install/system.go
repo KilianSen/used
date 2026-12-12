@@ -7,6 +7,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"time"
 
 	"github.com/KilianSen/used/internal/config"
 	"github.com/KilianSen/used/internal/update"
@@ -62,12 +63,25 @@ func UninstallSystem() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := os.Remove(systemBinary()); err != nil && !os.IsNotExist(err) {
+	if err := removeRetry(systemBinary()); err != nil && !os.IsNotExist(err) {
 		summary += fmt.Sprintf("\n  couldn't remove %s (%v); delete it by hand", systemBinary(), err)
 	} else {
 		summary += "\n  removed " + systemBinary()
 	}
 	return summary + "\n  kept " + config.SystemDir() + " (config, machine-id)", nil
+}
+
+// removeRetry: on Windows a just-stopped process can hold its exe open for a
+// moment longer.
+func removeRetry(path string) error {
+	var err error
+	for range 20 {
+		if err = os.Remove(path); err == nil || os.IsNotExist(err) {
+			return err
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return err
 }
 
 // RestartSystem restarts the service, e.g. after `used update` replaced

@@ -130,7 +130,7 @@ func stopAgents(exe string) int {
 		if e.ProcessID == uint32(os.Getpid()) {
 			continue
 		}
-		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, e.ProcessID)
+		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE|windows.SYNCHRONIZE, false, e.ProcessID)
 		if err != nil {
 			continue
 		}
@@ -139,6 +139,8 @@ func stopAgents(exe string) int {
 		if windows.QueryFullProcessImageName(h, 0, &buf[0], &size) == nil &&
 			strings.EqualFold(windows.UTF16ToString(buf[:size]), exe) &&
 			windows.TerminateProcess(h, 0) == nil {
+			// Terminating is asynchronous; the exe stays locked until it's done.
+			_, _ = windows.WaitForSingleObject(h, 5000)
 			n++
 		}
 		windows.CloseHandle(h)
