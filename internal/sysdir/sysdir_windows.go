@@ -49,13 +49,59 @@ func create(dir string) error {
 	return windows.CreateDirectory(p, sa)
 }
 
-// trusted may own or write: SYSTEM, Administrators, TrustedInstaller.
+// trusted may own or write: SYSTEM, Administrators, TrustedInstaller, and
+// any account in the local Administrators group. (An elevated admin's new
+// folders are owned by their own account on modern Windows; an admin could
+// do anything anyway. What we must refuse is an ordinary user.)
 func trusted(sid *windows.SID) bool {
-	if sid.IsWellKnown(windows.WinLocalSystemSid) || sid.IsWellKnown(windows.WinBuiltinAdministratorsSid) ||
-		sid.String() == "S-1-3-4" { // OWNER RIGHTS: the owner, checked separately
+	switch {
+	case sid.IsWellKnown(windows.WinLocalSystemSid), sid.IsWellKnown(windows.WinBuiltinAdministratorsSid),
+		sid.String() == "S-1-3-4", // OWNER RIGHTS: the owner, checked separately
+		sid.String() == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464": // TrustedInstaller
 		return true
 	}
-	return sid.String() == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" // TrustedInstaller
+	return isLocalAdmin(sid)
+}
+
+var (
+	netapi32               = windows.NewLazySystemDLL("netapi32.dll")
+	pNetUserGetLocalGroups = netapi32.NewProc("NetUserGetLocalGroups")
+)
+
+// isLocalAdmin: is sid a user in the local Administrators group (directly
+// or through a domain group)?
+func isLocalAdmin(sid *windows.SID) bool {
+	account, domain, use, err := sid.LookupAccount("")
+	if err != nil || use != windows.SidTypeUser {
+		return false
+	}
+	name, err := windows.UTF16PtrFromString(domain + `\` + account)
+	if err != nil {
+		return false
+	}
+	var buf *byte
+	var read, total uint32
+	const lgIncludeIndirect = 1
+	r, _, _ := pNetUserGetLocalGroups.Call(0, uintptr(unsafe.Pointer(name)), 0, lgIncludeIndirect,
+		uintptr(unsafe.Pointer(&buf)), 0xFFFFFFFF /* MAX_PREFERRED_LENGTH */, uintptr(unsafe.Pointer(&read)), uintptr(unsafe.Pointer(&total)))
+	if r != 0 || buf == nil {
+		return false
+	}
+	defer windows.NetApiBufferFree(buf)
+	admins, err := windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid)
+	if err != nil {
+		return false
+	}
+	adminName, _, _, err := admins.LookupAccount("")
+	if err != nil {
+		return false
+	}
+	for _, g := range unsafe.Slice((**uint16)(unsafe.Pointer(buf)), read) { // LOCALGROUP_USERS_INFO_0
+		if windows.UTF16PtrToString(g) == adminName {
+			return true
+		}
+	}
+	return false
 }
 
 // checkOne: owner is trusted and no allow-ACE gives anyone else write rights.

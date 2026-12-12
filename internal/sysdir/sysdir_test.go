@@ -36,7 +36,7 @@ func TestCheckRejectsUserOwnedDir(t *testing.T) {
 	dir := t.TempDir()
 	err := Check(dir)
 	if isRoot() {
-		t.Skip("running as root/admin owns the temp dir")
+		t.Skip("an admin owns the temp dir")
 	}
 	if _, ok := err.(*Insecure); !ok {
 		t.Fatalf("want Insecure, got %v", err)
