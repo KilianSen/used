@@ -40,6 +40,11 @@ func TestWinSystemProbe(t *testing.T) {
 		{"never", "never", false, []step{
 			{at: 3, sess: user(2, false), source: SourceNone},
 		}},
+		{"auto, Fast Startup: auto-logon right after a resume doesn't count", "auto", true, []step{
+			{at: 1, noSess: true},
+			{at: 24 * 60, noSess: true}, // "shut down" a day later (hibernated), woken by WoL
+			{at: 24*60 + 1, sess: user(24*60+0.5, false), source: SourceNone},
+		}},
 		{"always", "always", true, []step{
 			{at: 1, sess: user(0.5, false), source: SourceSession, idleMin: 0.5},
 		}},

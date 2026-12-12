@@ -1,13 +1,13 @@
 //go:build linux || darwin
 
-package daemon
+package ipc
 
 import "net"
 
-// peerOf asks the kernel who is on the other end of a unix socket. The PID
+// PeerOf asks the kernel who is on the other end of a unix socket. The PID
 // is as seen from our PID namespace, so a caller inside a container
 // resolves to its host PID.
-func peerOf(c net.Conn) Peer {
+func PeerOf(c net.Conn) Peer {
 	p := Peer{UID: -1}
 	uc, ok := c.(*net.UnixConn)
 	if !ok {
@@ -19,5 +19,9 @@ func peerOf(c net.Conn) Peer {
 	}
 	_ = raw.Control(func(fd uintptr) { p.PID, p.UID = peerFD(int(fd)) })
 	p.Admin = p.UID == 0
+	p.System = p.UID == 0
 	return p
 }
+
+// ServerOf (client side): on unix sockets the same call tells us who serves.
+func ServerOf(c net.Conn) Peer { return PeerOf(c) }

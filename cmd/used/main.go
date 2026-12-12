@@ -20,6 +20,7 @@ import (
 	"github.com/KilianSen/used/internal/daemon"
 	"github.com/KilianSen/used/internal/history"
 	"github.com/KilianSen/used/internal/install"
+	"github.com/KilianSen/used/internal/sysdir"
 )
 
 var version = "dev" // set by -ldflags "-X main.version=…"
@@ -51,6 +52,7 @@ var commands = map[string]command{
 var order = []string{"status", "watch", "history", "explain", "exec", "hold", "release", "auto", "daemon", "agent", "tray", "install", "update", "uninstall", "config", "version"}
 
 func main() {
+	daemon.Version = version
 	if len(os.Args) < 2 || os.Args[1] == "-h" || os.Args[1] == "--help" || os.Args[1] == "help" {
 		usage()
 		return
@@ -194,6 +196,14 @@ func cmdDaemon(cfg config.Config, args []string) error {
 		background()
 	}
 	if *system || service {
+		// Runs as root/SYSTEM and trusts what's in the system dir: refuse a
+		// dir others can write, and keep the config (secrets) admin-only.
+		if err := sysdir.Ensure(config.SystemDir()); err != nil {
+			return err
+		}
+		if err := sysdir.MakePrivate(config.SystemPath()); err != nil {
+			return err
+		}
 		var err error
 		if cfg, err = config.LoadSystem(); err != nil {
 			return err

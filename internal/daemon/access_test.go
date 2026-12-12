@@ -30,7 +30,11 @@ func systemDaemon(t *testing.T, allowUserLeases bool) *Daemon {
 
 func call(d *Daemon, peer Peer, method, path, body, token string) int {
 	req := httptest.NewRequest(method, path, strings.NewReader(body))
-	req = req.WithContext(context.WithValue(req.Context(), peerKey{}, peer))
+	ci := conn{peer: peer} // as withPeer builds it at accept
+	if peer.PID > 0 {
+		ci.session, ci.inSession = osession.OfPID(peer.PID)
+	}
+	req = req.WithContext(context.WithValue(req.Context(), peerKey{}, ci))
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
@@ -94,5 +98,13 @@ func TestOverrideFromLoginSession(t *testing.T) {
 	me := Peer{PID: os.Getpid(), UID: os.Getuid()}
 	if got := call(d, me, "POST", "/v1/override", `{"mode":"hold"}`, ""); got != http.StatusOK {
 		t.Errorf("hold from a login session: %d", got)
+	}
+}
+
+func TestBodyLimit(t *testing.T) {
+	d := systemDaemon(t, true)
+	huge := `{"tag":"` + strings.Repeat("A", 2*maxBody) + `"}`
+	if got := call(d, Peer{PID: os.Getpid(), UID: 1}, "POST", "/v1/workloads", huge, ""); got != http.StatusBadRequest {
+		t.Fatalf("oversized body: %d, want 400", got)
 	}
 }

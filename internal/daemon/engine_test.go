@@ -50,7 +50,7 @@ func TestEngineAgents(t *testing.T) {
 	// Agent connects (auto-logon): its idle counter starts at logon, which
 	// must not count.
 	sess := osession.Info{ID: "1", User: "kilia"}
-	gen := e.AgentConnect(sess)
+	gen, _ := e.AgentConnect(sess)
 	e.AgentReading("1", gen, sense.Reading{Idle: 5 * time.Second, Source: sense.SourceHID})
 	if s := step(time.Second); s.Status.State != presence.Unused || len(s.Status.Sessions) != 1 {
 		t.Fatalf("auto-logon: %s, %d sessions", s.Status.State, len(s.Status.Sessions))
@@ -82,33 +82,61 @@ func TestEngineAgents(t *testing.T) {
 	}
 }
 
-func TestEngineAgentReplacedAndGone(t *testing.T) {
+func TestEngineOneAgentPerSession(t *testing.T) {
 	e, now := newTestEngine(t)
 	sess := osession.Info{ID: "2", User: "u"}
-	old := e.AgentConnect(sess)
-	cur := e.AgentConnect(sess) // agent restarted
-	e.AgentReading("2", old, sense.Reading{Idle: 0, Source: sense.SourceHID})
-	*now = now.Add(time.Second)
-	if s := e.Tick(); len(s.Status.Sessions) != 0 {
-		t.Fatalf("old generation's reading was used")
+	first, ok := e.AgentConnect(sess)
+	if !ok {
+		t.Fatal("first agent refused")
 	}
-	if e.AgentGone("2", old) {
+	if _, ok := e.AgentConnect(sess); ok {
+		t.Fatal("second agent accepted while the first is live")
+	}
+	// The first goes silent: a new one may take over, and the old stream
+	// learns it was dropped.
+	*now = now.Add(agentStale + time.Second)
+	second, ok := e.AgentConnect(sess)
+	if !ok {
+		t.Fatal("replacement for a stale agent refused")
+	}
+	if e.AgentReading("2", first, sense.Reading{Source: sense.SourceHID}) {
+		t.Fatal("dropped agent's reading accepted")
+	}
+	if e.AgentGone("2", first) {
 		t.Fatal("old generation removed the new agent")
 	}
-	if !e.AgentGone("2", cur) || e.HasAgent("2") {
-		t.Fatal("current agent not removed")
+	if !e.AgentReading("2", second, sense.Reading{Source: sense.SourceHID}) || !e.AgentGone("2", second) {
+		t.Fatal("current agent not handled")
 	}
 }
 
-func TestEngineSuspendIsNotLoss(t *testing.T) {
+func TestEngineSuspend(t *testing.T) {
 	e, now := newTestEngine(t)
-	gen := e.AgentConnect(osession.Info{ID: "1"})
-	e.AgentReading("1", gen, sense.Reading{Source: sense.SourceHID, Idle: time.Hour})
+	gen, _ := e.AgentConnect(osession.Info{ID: "1"})
+	*now = now.Add(500 * time.Millisecond)
+	e.AgentReading("1", gen, sense.Reading{Source: sense.SourceHID})
 	*now = now.Add(time.Second)
-	e.Tick()
-	*now = now.Add(8 * time.Hour) // laptop slept; no tick, no readings
-	if s := e.Tick(); len(s.Lost) != 0 || !e.HasAgent("1") {
+	if s := e.Tick(); s.Status.State != presence.Active {
+		t.Fatalf("before sleep: %s", s.Status.State)
+	}
+	slept := *now
+	*now = now.Add(8 * time.Hour) // asleep: no ticks, no readings
+	s := e.Tick()
+	if len(s.Lost) != 0 || !e.HasAgent("1") {
 		t.Fatal("agent counted as lost after sleep")
+	}
+	if !s.SuspendedAt.Equal(slept) || s.SuspendedFrom != presence.Active {
+		t.Fatalf("sleep not reported: at %v from %q", s.SuspendedAt, s.SuspendedFrom)
+	}
+	if s.Status.State != presence.Unused {
+		t.Fatalf("after wake, the pre-sleep reading counted: %s", s.Status.State)
+	}
+	// Fresh input after waking counts again.
+	*now = now.Add(500 * time.Millisecond)
+	e.AgentReading("1", gen, sense.Reading{Source: sense.SourceHID})
+	*now = now.Add(time.Second)
+	if s := e.Tick(); s.Status.State != presence.Active {
+		t.Fatalf("input after wake: %s", s.Status.State)
 	}
 }
 
@@ -117,7 +145,7 @@ func TestEngineOverrideReachesLaterAgents(t *testing.T) {
 	if err := e.SetOverride("release", 0, true); err != nil {
 		t.Fatal(err)
 	}
-	gen := e.AgentConnect(osession.Info{ID: "1"})
+	gen, _ := e.AgentConnect(osession.Info{ID: "1"})
 	e.AgentReading("1", gen, sense.Reading{Idle: 0, Source: sense.SourceHID})
 	*now = now.Add(time.Second)
 	if s := e.Tick(); s.Status.State != presence.Unused || s.Status.Sessions[0].Reasons[0] != "override:release" {

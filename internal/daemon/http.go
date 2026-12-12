@@ -158,6 +158,7 @@ func (d *Daemon) stream(w http.ResponseWriter, r *http.Request) {
 
 // decode reads a JSON body and parses the duration field it points at.
 func decode(w http.ResponseWriter, r *http.Request, v any, dur func() string) (time.Duration, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxBody) // any local user can send this
 	if err := json.NewDecoder(r.Body).Decode(v); err != nil {
 		fail(w, http.StatusBadRequest, "bad json: "+err.Error())
 		return 0, false
@@ -172,6 +173,9 @@ func decode(w http.ResponseWriter, r *http.Request, v any, dur func() string) (t
 	}
 	return d, true
 }
+
+// maxBody bounds request bodies (leases, overrides): they're tiny.
+const maxBody = 64 << 10
 
 func reply(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")

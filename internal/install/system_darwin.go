@@ -5,6 +5,7 @@ import (
 	"html"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/KilianSen/used/internal/osession"
 )
@@ -23,10 +24,8 @@ func isAdmin() bool { return os.Geteuid() == 0 }
 
 func systemInstalled() bool { _, err := os.Stat(systemPlist); return err == nil }
 
-func protectDir(dir string) error { return os.Chmod(dir, 0o755) }
-
 func installSystem(exe string) (string, error) {
-	_ = run("launchctl", "bootout", "system/"+label)
+	bootout("system/" + label)
 	if err := write(systemPlist, plist(exe, systemLog(), "daemon", "--system")); err != nil {
 		return "", err
 	}
@@ -38,7 +37,7 @@ func installSystem(exe string) (string, error) {
 	}
 	for _, s := range osession.List() { // start it in the session that's already open
 		domain := fmt.Sprintf("gui/%d", s.UID)
-		_ = run("launchctl", "bootout", domain+"/"+agentLabel)
+		bootout(domain + "/" + agentLabel)
 		_ = run("launchctl", "bootstrap", domain, agentPlist)
 	}
 	return fmt.Sprintf("LaunchDaemon %s (starts at boot)\n  runs  %s daemon --system\n  logs  %s\n  agent %s (every GUI session)%s",
@@ -75,7 +74,24 @@ func uninstallSystem() (string, error) {
 }
 
 func startSystem() error { return run("launchctl", "bootstrap", "system", systemPlist) }
-func stopSystem() error  { return run("launchctl", "bootout", "system/"+label) }
+func stopSystem() error  { bootout("system/" + label); return nil }
+
+// restartSystem: kickstart -k restarts the loaded job in place; bootout +
+// bootstrap races launchd tearing the old job down ("Bootstrap failed: 5").
+func restartSystem() error { return run("launchctl", "kickstart", "-k", "system/"+label) }
+
+// bootout unloads a job and waits until launchd has let go of it.
+func bootout(target string) {
+	if run("launchctl", "bootout", target) != nil {
+		return // wasn't loaded
+	}
+	for range 50 {
+		if run("launchctl", "print", target) != nil {
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+}
 
 func userInstallHint() string {
 	dir := invokingUserConfigDir() // …/Library/Application Support

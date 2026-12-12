@@ -19,12 +19,23 @@ import (
 
 const spawnRetry = 30 * time.Second
 
+// spawnGrace: after the service (re)starts, agents still running from
+// before reconnect within a few seconds (their backoff starts at 1 s);
+// wait this long before starting new ones, so sessions don't get two.
+const spawnGrace = 10 * time.Second
+
 func (d *Daemon) spawnAgents() {
 	if d.spawnOff {
 		return
 	}
 	if d.spawnLast == nil {
+		// First run after (re)start: give agents from before the restart
+		// spawnGrace to reconnect before starting new ones.
 		d.spawnLast = map[string]time.Time{}
+		for _, s := range osession.List() {
+			d.spawnLast[s.ID] = time.Now().Add(spawnGrace - spawnRetry)
+		}
+		return
 	}
 	for _, s := range osession.List() {
 		if d.engine.HasAgent(s.ID) || time.Since(d.spawnLast[s.ID]) < spawnRetry {
@@ -33,7 +44,7 @@ func (d *Daemon) spawnAgents() {
 		d.spawnLast[s.ID] = time.Now()
 		err := startAgent(s.ID)
 		switch {
-		case errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD), errors.Is(err, windows.ERROR_ACCESS_DENIED):
+		case errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD): // only LocalSystem may do this
 			d.spawnOff = true
 			d.log.Info("not running as LocalSystem: not starting session agents (run `used agent` in each session by hand)")
 			return

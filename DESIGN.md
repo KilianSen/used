@@ -195,7 +195,7 @@ LocalSystem process can see on its own:
 
 | OS      | Input                                             | Session                              |
 |---------|---------------------------------------------------|--------------------------------------|
-| Linux   | raw evdev, all devices (login screen included)    | logind seat0 active session; greeter = none |
+| Linux   | raw evdev, all devices (login screen included), rescanned every 5 s; none open → no input source | logind seat0 active session; greeter = none |
 | macOS   | IOHIDSystem `HIDIdleTime` (login window included) | console user (`loginwindow` = none); no lock state |
 | Windows | none: only logons and unlocks (`input_source: "session"`) | WTS console session, lock flag, RDP |
 
@@ -203,10 +203,15 @@ LocalSystem process can see on its own:
   input at the login screen (someone typing there is someone there).
 - It starts at boot, so only input after daemon start counts: an idle
   counter that begins at boot must not read as a person.
+- Sleep: a gap of more than 30 s between ticks is recorded in the history
+  as `unused` (reason `suspended`) from the moment it fell asleep; after
+  waking only new input counts.
 - Windows: an unlock always counts as input. A logon counts per
   `presence.logon_is_input`: `auto` (default) skips an automatic logon
   (`AutoAdminLogon = 1`) within 5 min of boot — the usual case on machines
-  woken by WoL — and counts every other; `always`; `never`.
+  woken by WoL — and counts every other; `always`; `never`. With Fast
+  Startup a "shutdown" hibernates the service instead of stopping it, so
+  waking from a long gap counts as the boot for this rule.
 
 IPC: Unix domain socket (`/run/used/used.sock`, macOS
 `/var/run/used/used.sock`) or Windows named pipe (`\\.\pipe\used`). Peer
@@ -322,6 +327,12 @@ latest + short window aggregates (avg / p95 over the heartbeat interval).
 | GPU      | util %, VRAM used/total, temp, power, per-PID util                     | NVML (dlopen via purego), Windows `GPU Engine`/`GPU Adapter Memory` counters, Linux DRM `fdinfo` + sysfs, macOS IOAccelerator `PerformanceStatistics` |
 | Thermal  | CPU/GPU temps, throttling state                                        | gopsutil sensors, IOKit thermal state, WMI |
 | Power    | AC/battery, battery %, lid, power draw where available                 | IOPowerSources, `GetSystemPowerStatus`, UPower/sysfs |
+
+Next to the fractions, every payload carries `metrics.capacity`: CPU
+threads and physical cores, CPU model, RAM, swap and each GPU's VRAM (when
+the OS reports it). With `[report] absolute = true` every bucket also
+carries machine units: `cpu_cores` (logical CPUs busy), `mem_bytes`, and on
+the total `gpu_mem_bytes`.
 
 Every resource metric is reported three ways:
 
@@ -457,10 +468,15 @@ GET  /metrics                Prometheus exposition (optional, can bind TCP)
 ```
 
 Access (system daemon; the per-user socket is `0600` and checks nothing).
-Every local user can connect (socket `0666`; pipe: SYSTEM + Administrators
-full, authenticated users read/write). The caller's PID, UID and admin
-status come from the OS per connection (`SO_PEERCRED`, `LOCAL_PEERCRED`,
+Every local user can connect (socket `0666` in a root-owned dir; pipe:
+SYSTEM, Administrators and the pipe's owner full, authenticated users
+read/write but not `FILE_CREATE_PIPE_INSTANCE`, so nobody else can open
+server instances of it). The caller's PID, UID, admin status and login
+session come from the OS when it connects (`SO_PEERCRED`, `LOCAL_PEERCRED`,
 `GetNamedPipeClientProcessId` + process token), never from the request.
+Clients check the other way too: the system endpoint must be served by
+root/SYSTEM, a per-user socket by the user, and the token only goes to the
+system daemon. Request bodies are capped at 64 KB.
 
 | Endpoint                 | Allowed for |
 |--------------------------|-------------|
@@ -473,6 +489,12 @@ status come from the OS per connection (`SO_PEERCRED`, `LOCAL_PEERCRED`,
 The token (`<system dir>/token`, created at first start, readable by
 root/SYSTEM/Administrators only) is for schedulers running as service
 accounts: the CLI sends it as `Authorization: Bearer …` when it can read it.
+
+The system dir (config, token, machine ID, log) must be writable by
+admins only: the daemon refuses to start otherwise, and the install
+refuses a dir someone else created first (on Windows, ProgramData lets any
+user create subfolders). `config.toml` and the token are admin-only
+readable; files are created with their final permissions.
 
 ### 6.7 CLI
 
@@ -556,6 +578,7 @@ allow_user_leases = false          # system daemon: let any user register their 
 heartbeat = "60s"
 app_names = false                  # include app-provided detail strings in evidence
 labels    = { site = "office-a" }
+absolute  = false                  # also report load in machine units (cores, bytes)
 
 [[webhook]]
 url     = "https://scheduler.internal/hooks/used"
@@ -721,10 +744,14 @@ Deviations from the sections above, for now:
 
 - Session agents (phase B): `used agent` per login session streams its
   readings to the system daemon (`POST /v1/agent`); one presence machine
-  per session, machine state = the highest. Started by the Windows service
-  (`CreateProcessAsUser`, restarted after 30 s if missing), a global
-  systemd user unit, or a LaunchAgent. `agent.lost` when one stops while
-  its session lives on. macOS tracks the console session only.
+  per session, machine state = the highest. One agent per session (a
+  second gets 409 and exits); an agent of another version gets 426 and
+  restarts from the current binary, so `used update` replaces them too.
+  Started by the Windows service (`CreateProcessAsUser`, retried after 30
+  s if missing), XDG autostart on Linux (GNOME, KDE, Xfce, MATE, Cinnamon,
+  LXQt; tiling WMs need their own autostart), or a LaunchAgent on macOS.
+  `agent.lost` when one stops while its session lives on. macOS tracks the
+  console session only.
 - Without an agent a session falls back to the agent-less probe (§3).
 - Per-user mode: single process (`used daemon`) running as the user. Cross-user workload metrics depend on what the OS lets an
   unprivileged process see: fine on Linux (/proc, cgroups) and Windows,

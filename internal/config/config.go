@@ -19,6 +19,7 @@ import (
 	"github.com/KilianSen/used/internal/notify"
 	"github.com/KilianSen/used/internal/presence"
 	"github.com/KilianSen/used/internal/sense"
+	"github.com/KilianSen/used/internal/sysdir"
 	"github.com/KilianSen/used/internal/webhook"
 	"github.com/KilianSen/used/internal/workload"
 )
@@ -53,6 +54,9 @@ type Config struct {
 		Heartbeat time.Duration     `toml:"heartbeat"`
 		AppNames  bool              `toml:"app_names"`
 		Labels    map[string]string `toml:"labels"`
+		// Absolute adds machine units (cores busy, bytes) next to every
+		// load fraction in the payload's metrics.
+		Absolute bool `toml:"absolute"`
 	} `toml:"report"`
 	Webhook []webhook.Config `toml:"webhook"`
 	MQTT    mqtt.Config      `toml:"mqtt"`
@@ -256,6 +260,10 @@ func (c Config) MachineID() string {
 		return string(b)
 	}
 	id := strings.ToLower(rand.Text())
+	if c.System {
+		_ = sysdir.Write(path, []byte(id)) // the dir was checked at start
+		return id
+	}
 	_ = os.MkdirAll(filepath.Dir(path), 0o755)
 	_ = os.WriteFile(path, []byte(id), 0o644)
 	return id

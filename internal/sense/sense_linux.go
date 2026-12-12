@@ -54,7 +54,7 @@ func (p *linuxProbe) Read() (Reading, error) {
 	r.Remote = s.remote
 
 	switch {
-	case p.raw != nil && p.raw.seen():
+	case p.raw.usable() && p.raw.seen():
 		r.Idle, r.Source = p.raw.idle(), SourceHID
 	case p.mutterIdle(&r.Idle):
 		r.Source = SourceCompositor

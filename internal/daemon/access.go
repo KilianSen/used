@@ -9,7 +9,7 @@ import (
 	"strings"
 
 	"github.com/KilianSen/used/internal/config"
-	"github.com/KilianSen/used/internal/osession"
+	"github.com/KilianSen/used/internal/sysdir"
 )
 
 // Access control for the system daemon, whose endpoint every local user can
@@ -26,18 +26,18 @@ import (
 //
 // The per-user daemon's socket is private to its user, so it checks nothing.
 
-// loadToken reads the token, creating it on first start.
+// loadToken reads the token, creating it on first start. The file is
+// (re)written with admin-only permissions either way, which also repairs a
+// token left readable by an older version.
 func loadToken() (string, error) {
 	path := config.TokenPath()
+	tok := ""
 	if b, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(b))) >= 32 {
-		return strings.TrimSpace(string(b)), nil
+		tok = strings.TrimSpace(string(b))
+	} else {
+		tok = strings.ToLower(rand.Text() + rand.Text())
 	}
-	tok := strings.ToLower(rand.Text() + rand.Text())
-	if err := os.WriteFile(path, []byte(tok+"\n"), 0o600); err != nil {
-		return "", err
-	}
-	if err := restrictToAdmins(path); err != nil {
-		_ = os.Remove(path)
+	if err := sysdir.WritePrivate(path, []byte(tok+"\n")); err != nil {
 		return "", err
 	}
 	return tok, nil
@@ -57,8 +57,7 @@ func (d *Daemon) mayOverride(r *http.Request) error {
 	if !d.cfg.System || d.privileged(r) {
 		return nil
 	}
-	p := peerFrom(r.Context())
-	if s, ok := osession.OfPID(p.PID); ok && (s.UID < 0 || s.UID == p.UID) {
+	if _, ok := sessionFrom(r.Context()); ok {
 		return nil
 	}
 	return errors.New("hold/release needs a login session on this machine, admin/root, or the token in " + config.TokenPath())

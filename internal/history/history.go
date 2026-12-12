@@ -56,12 +56,17 @@ func New(max int) *Log {
 	return &Log{max: max}
 }
 
-// Record appends a transition. Callers record in time order.
+// Record appends a transition. Times are wall-clock: if the clock stepped
+// back, a transition is moved up to the previous one's time, so the log
+// stays ordered.
 func (l *Log) Record(t Transition) {
 	t.At = t.At.UTC()
 	t.Reasons = append([]string(nil), t.Reasons...)
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if n := len(l.items); n > 0 && t.At.Before(l.items[n-1].At) {
+		t.At = l.items[n-1].At
+	}
 	if len(l.items) == l.max {
 		copy(l.items, l.items[1:])
 		l.items = l.items[:len(l.items)-1]
@@ -89,14 +94,15 @@ func (l *Log) Query(since, now time.Time) Report {
 		r.Since = covered
 	}
 	start := r.Since
+	if start.After(now) {
+		// A window that starts in the future (clocks disagree, or ours
+		// stepped back): we can't vouch for it.
+		return r
+	}
 	r.Complete = !start.Before(covered)
 	if !r.Complete {
 		start = covered
 	}
-	if start.After(now) {
-		return r
-	}
-
 	// State at start: the last transition at or before it.
 	var cur presence.State
 	i := 0

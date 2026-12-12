@@ -95,3 +95,21 @@ func TestParseSince(t *testing.T) {
 		}
 	}
 }
+
+func TestFutureSinceIsUnknown(t *testing.T) {
+	l := wolNight()
+	r := l.Query(at(70), at(60)) // since is after now
+	if r.Complete || r.Used {
+		t.Fatalf("future since must not read as complete+unused: %+v", r)
+	}
+}
+
+func TestRecordClockStepBack(t *testing.T) {
+	l := New(0)
+	l.Record(Transition{At: at(10), To: presence.Unused})
+	l.Record(Transition{At: at(5), From: presence.Unused, To: presence.Active}) // clock stepped back
+	r := l.Query(at(0), at(20))
+	if !r.Used || !r.FirstUsedAt.Equal(at(10)) || r.UsedSeconds != 600 {
+		t.Fatalf("out-of-order transition: %+v", r)
+	}
+}

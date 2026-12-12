@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/KilianSen/used/internal/config"
+	"github.com/KilianSen/used/internal/sysdir"
 	"github.com/KilianSen/used/internal/update"
 )
 
@@ -37,12 +38,18 @@ func InstallSystem() (string, error) {
 		return "", err
 	}
 	_ = stopSystem() // replacing a running install
-	if err := CopyBinary(exe, systemBinary()); err != nil {
+	copied, err := CopyBinary(exe, systemBinary())
+	if err != nil {
 		return "", err
 	}
 	seeded, err := seedSystemDir()
 	if err != nil {
 		return "", err
+	}
+	if copied { // so uninstall removes only a binary we put there
+		if err := sysdir.Write(binaryMarker(), []byte(systemBinary()+"\n")); err != nil {
+			return "", err
+		}
 	}
 	summary, err := installSystem(systemBinary())
 	if err != nil {
@@ -64,10 +71,17 @@ func UninstallSystem() (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if err := removeRetry(systemBinary()); err != nil && !os.IsNotExist(err) {
-		summary += fmt.Sprintf("\n  couldn't remove %s (%v); delete it by hand", systemBinary(), err)
-	} else {
-		summary += "\n  removed " + systemBinary()
+	// %ProgramFiles%\used is ours alone; /usr/local/bin is shared.
+	switch _, marked := os.Stat(binaryMarker()); {
+	case marked != nil && runtime.GOOS != "windows":
+		summary += "\n  kept " + systemBinary() + " (it was there before `used install --system`)"
+	default:
+		if err := removeRetry(systemBinary()); err != nil && !os.IsNotExist(err) {
+			summary += fmt.Sprintf("\n  couldn't remove %s (%v); delete it by hand", systemBinary(), err)
+		} else {
+			summary += "\n  removed " + systemBinary()
+			_ = os.Remove(binaryMarker())
+		}
 	}
 	return summary + "\n  kept " + config.SystemDir() + " (config, machine-id)", nil
 }
@@ -87,24 +101,25 @@ func removeRetry(path string) error {
 
 // RestartSystem restarts the service, e.g. after `used update` replaced
 // the system binary.
-func RestartSystem() error {
-	_ = stopSystem()
-	return startSystem()
-}
+func RestartSystem() error { return restartSystem() }
+
+// binaryMarker records that the system binary is our copy.
+func binaryMarker() string { return filepath.Join(config.SystemDir(), "installed-binary") }
 
 // CopyBinary installs src at dst (atomically; works while dst runs).
-func CopyBinary(src, dst string) error {
+// copied is false when src already is dst.
+func CopyBinary(src, dst string) (copied bool, err error) {
 	if same, _ := samePath(src, dst); same {
-		return nil
+		return false, nil
 	}
 	bin, err := os.ReadFile(src)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return err
+		return false, err
 	}
-	return update.Replace(dst, bin)
+	return true, update.Replace(dst, bin)
 }
 
 func samePath(a, b string) (bool, error) {
@@ -124,10 +139,7 @@ func samePath(a, b string) (bool, error) {
 // machine keeps its ID and settings when it moves to the system daemon.
 func seedSystemDir() ([]string, error) {
 	dir := config.SystemDir()
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return nil, err
-	}
-	if err := protectDir(dir); err != nil {
+	if err := sysdir.Ensure(dir); err != nil {
 		return nil, err
 	}
 	userDir := invokingUserConfigDir()
@@ -136,9 +148,9 @@ func seedSystemDir() ([]string, error) {
 	}
 	var copied []string
 	for _, f := range []struct {
-		name string
-		mode os.FileMode
-	}{{"config.toml", 0o600}, {"machine-id", 0o644}} { // config may hold secrets
+		name    string
+		private bool
+	}{{"config.toml", true}, {"machine-id", false}} { // config may hold secrets
 		dst := filepath.Join(dir, f.name)
 		if _, err := os.Stat(dst); err == nil {
 			continue
@@ -147,7 +159,11 @@ func seedSystemDir() ([]string, error) {
 		if err != nil {
 			continue
 		}
-		if err := os.WriteFile(dst, b, f.mode); err != nil {
+		write := sysdir.Write
+		if f.private {
+			write = sysdir.WritePrivate
+		}
+		if err := write(dst, b); err != nil {
 			return copied, err
 		}
 		copied = append(copied, filepath.Join(userDir, "used", f.name)+" → "+dst)

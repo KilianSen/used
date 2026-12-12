@@ -263,6 +263,39 @@ Not covered by CI (no human, no desktop session on the runners):
 - [ ] Windows: an agent in an RDP session; lock, then unlock → `active`.
 - [ ] A reboot with nobody logging in, and the end-to-end WoL flow.
 
+## Review of v0.3.0 and fixes
+
+Three independent reviews (security, logic, platform code) found 21
+problems; all are fixed:
+
+- Security (Windows): users could open extra instances of the daemon's
+  pipe (GENERIC_WRITE includes FILE_CREATE_PIPE_INSTANCE) and receive its
+  clients and the token. Clients now ask for narrower rights, and the
+  pipe's DACL withholds that right. Clients also check that SYSTEM (root)
+  serves the system endpoint, and send the token only there.
+- Security (Windows): a user-created `C:\ProgramData\used` stayed theirs.
+  It's now created with an explicit DACL; the install and the daemon
+  refuse a dir (or file in it) that non-admins own or can write. Secrets
+  are written with their final ACL (no readable window).
+- Linux agents were refused (a systemd user service isn't in a logind
+  session). Agents now start via XDG autostart (inside the session), and
+  PID → session falls back to the user's display session.
+- Windows reinstall failed (UpdateConfig with a zero ServiceType); recovery
+  actions never ran (non-crash failures flag); uninstall couldn't stop
+  other users' agents (SeDebugPrivilege) or left `used.exe.old`.
+- Linux missed input devices plugged in after boot (now rescanned) and
+  trusted logind's IdleHint as input without devices (no longer).
+- Agents: a stale stream stayed open while its readings were ignored (now
+  closed so the agent reconnects); one agent per session; version check
+  after `used update`; restart left duplicates (first spawn waits).
+- History: a future `--since` reported complete and unused (now unknown,
+  exit 4); clock steps keep the log ordered; sleep is recorded as unused.
+- Windows Fast Startup made an auto-logon count as a person.
+- A large request body could exhaust the daemon's memory (64 KB cap,
+  header timeout); session lookup at connect time (PID reuse); smaller
+  issues in launchd restarts, dbus reconnects, service deletion and
+  removing a `/usr/local/bin/used` the install didn't put there.
+
 ## Rough size
 
 A: about the size of the current `install` + `daemon` packages. B: the
