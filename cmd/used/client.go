@@ -20,36 +20,44 @@ import (
 var errNoDaemon = errors.New("daemon not running (start it with `used daemon`)")
 
 // client talks to the daemon's local API: the system daemon if one runs,
-// else the user's own.
-type client struct {
+// else the user's own. Each endpoint is checked for who serves it (ipc), and
+// the API token only ever goes to the system daemon.
+type client struct{ targets []target }
+
+type target struct {
 	http  *http.Client
-	token string // the system daemon's API token, if this user can read it
+	token string
 }
 
-func dial(cfg config.Config) *client {
-	paths := endpoints(cfg)
-	tok, _ := os.ReadFile(config.TokenPath()) // readable by root/admins only
-	return &client{token: strings.TrimSpace(string(tok)), http: &http.Client{Transport: &http.Transport{
+// dialErr marks "couldn't connect here": try the next endpoint.
+type dialErr struct{ err error }
+
+func (e dialErr) Error() string { return e.err.Error() }
+func (e dialErr) Unwrap() error { return e.err }
+
+func newTarget(path string, dialer func(context.Context, string) (net.Conn, error), token string) target {
+	return target{token: token, http: &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var err error
-			for _, p := range paths {
-				var c net.Conn
-				if c, err = ipc.Dial(ctx, p); err == nil {
-					return c, nil
-				}
+			c, err := dialer(ctx, path)
+			if err != nil {
+				return nil, dialErr{err}
 			}
-			return nil, err
+			return c, nil
 		},
 	}}}
 }
 
-// endpoints: an explicitly configured socket only; otherwise the system
-// daemon's, then the per-user one.
-func endpoints(cfg config.Config) []string {
-	if cfg.Socket != "" || cfg.System || os.Getenv("USED_SOCKET") != "" {
-		return []string{cfg.SocketPath()}
+func dial(cfg config.Config) *client {
+	switch {
+	case cfg.System:
+		tok, _ := os.ReadFile(config.TokenPath()) // readable by root/admins only
+		return &client{[]target{newTarget(cfg.SocketPath(), ipc.DialSystem, strings.TrimSpace(string(tok)))}}
+	case cfg.Socket != "" || os.Getenv("USED_SOCKET") != "":
+		return &client{[]target{newTarget(cfg.SocketPath(), ipc.DialUser, "")}}
 	}
-	return []string{config.SystemSocket(), cfg.SocketPath()}
+	sys := cfg
+	sys.System = true
+	return &client{append(dial(sys).targets, newTarget(cfg.SocketPath(), ipc.DialUser, ""))}
 }
 
 func (c *client) get(path string, out any) error        { return c.do("GET", path, nil, out) }
@@ -68,6 +76,20 @@ func (c *client) do(method, path string, body, out any) error {
 	return nil
 }
 
+// statusErr is an answer from the daemon with an error status.
+type statusErr struct {
+	code int
+	msg  string
+}
+
+func (e *statusErr) Error() string { return e.msg }
+
+// isNotRunning: nothing listens there (vs. something we refused).
+func isNotRunning(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) || errors.Is(err, os.ErrNotExist) || strings.Contains(err.Error(), "cannot find")
+}
+
 func (c *client) send(method, path string, body any) (*http.Response, error) {
 	var buf bytes.Buffer
 	if body != nil {
@@ -78,24 +100,57 @@ func (c *client) send(method, path string, body any) (*http.Response, error) {
 	return c.sendBody(method, path, &buf)
 }
 
-// sendBody sends body as is; an io.Pipe streams it.
-func (c *client) sendBody(method, path string, body io.Reader) (*http.Response, error) {
-	req, err := http.NewRequest(method, "http://used"+path, body)
-	if err != nil {
-		return nil, err
+// sendBody sends body as is; an io.Pipe streams it (to one endpoint only:
+// a stream can't be replayed to the next).
+func (c *client) sendBody(method, path string, body io.Reader, header ...string) (*http.Response, error) {
+	var buf []byte
+	if body != nil && len(c.targets) > 1 {
+		var err error
+		if buf, err = io.ReadAll(body); err != nil {
+			return nil, err
+		}
 	}
-	if c.token != "" {
-		req.Header.Set("Authorization", "Bearer "+c.token)
+	var resp *http.Response
+	var refused error
+	for _, t := range c.targets {
+		b := body
+		if buf != nil {
+			b = bytes.NewReader(buf)
+		}
+		req, err := http.NewRequest(method, "http://used"+path, b)
+		if err != nil {
+			return nil, err
+		}
+		if t.token != "" {
+			req.Header.Set("Authorization", "Bearer "+t.token)
+		}
+		for i := 0; i+1 < len(header); i += 2 {
+			req.Header.Set(header[i], header[i+1])
+		}
+		resp, err = t.http.Do(req)
+		var de dialErr
+		if errors.As(err, &de) {
+			if !isNotRunning(de.err) {
+				refused = de.err // an endpoint we didn't trust
+			}
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		break
 	}
-	resp, err := c.http.Do(req)
-	if err != nil {
+	if resp == nil {
+		if refused != nil {
+			return nil, fmt.Errorf("%w (%v)", errNoDaemon, refused)
+		}
 		return nil, errNoDaemon
 	}
 	if resp.StatusCode >= 300 {
 		defer resp.Body.Close()
 		var e struct{ Error string }
 		_ = json.NewDecoder(resp.Body).Decode(&e)
-		return nil, fmt.Errorf("%s %s: %s %s", method, path, resp.Status, e.Error)
+		return nil, &statusErr{code: resp.StatusCode, msg: fmt.Sprintf("%s %s: %s %s", method, path, resp.Status, e.Error)}
 	}
 	return resp, nil
 }

@@ -1,6 +1,8 @@
 package osession
 
 import (
+	"sync"
+
 	"golang.org/x/sys/unix"
 
 	"github.com/KilianSen/used/internal/macos"
@@ -9,15 +11,18 @@ import (
 // macOS: the session on the console. Fast-user-switched sessions in the
 // background aren't tracked; their agents are refused.
 
-var consoleUser func(store uintptr, uid, gid *uint32) uintptr
+var (
+	consoleUser func(store uintptr, uid, gid *uint32) uintptr
+	bindOnce    sync.Once
+)
 
 func console() (Info, bool) {
 	if macos.Load() != nil {
 		return Info{}, false
 	}
-	if consoleUser == nil {
+	bindOnce.Do(func() { // called from concurrent HTTP handlers
 		macos.Func(&consoleUser, macos.SystemConfiguration, "SCDynamicStoreCopyConsoleUser")
-	}
+	})
 	var uid, gid uint32
 	name := consoleUser(0, &uid, &gid)
 	if name == 0 {

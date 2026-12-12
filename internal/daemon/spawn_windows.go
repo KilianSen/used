@@ -24,7 +24,13 @@ func (d *Daemon) spawnAgents() {
 		return
 	}
 	if d.spawnLast == nil {
+		// First run after (re)start: agents from before the restart are
+		// reconnecting; give them spawnRetry before starting new ones.
 		d.spawnLast = map[string]time.Time{}
+		for _, s := range osession.List() {
+			d.spawnLast[s.ID] = time.Now()
+		}
+		return
 	}
 	for _, s := range osession.List() {
 		if d.engine.HasAgent(s.ID) || time.Since(d.spawnLast[s.ID]) < spawnRetry {
@@ -33,7 +39,7 @@ func (d *Daemon) spawnAgents() {
 		d.spawnLast[s.ID] = time.Now()
 		err := startAgent(s.ID)
 		switch {
-		case errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD), errors.Is(err, windows.ERROR_ACCESS_DENIED):
+		case errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD): // only LocalSystem may do this
 			d.spawnOff = true
 			d.log.Info("not running as LocalSystem: not starting session agents (run `used agent` in each session by hand)")
 			return

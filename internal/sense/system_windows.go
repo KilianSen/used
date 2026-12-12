@@ -71,7 +71,14 @@ type winSystemProbe struct {
 	known     bool // cur holds the session seen on the last read
 	cur       winSession
 	lastInput time.Time
+	lastRead  time.Time
 }
+
+// resumeGap: a gap this long between reads (every second) means we were
+// hibernated or asleep. With Fast Startup a "shutdown" hibernates session 0,
+// so the service never restarts: the wake-up is the boot that counts for
+// the auto-logon rule.
+const resumeGap = 30 * time.Second
 
 func newSystemProbe(o Options) (Probe, error) {
 	ticks, _, _ := pGetTickCount64.Call()
@@ -87,6 +94,10 @@ func newSystemProbe(o Options) (Probe, error) {
 
 func (p *winSystemProbe) Read() (Reading, error) {
 	now := p.now()
+	if !p.lastRead.IsZero() && now.Sub(p.lastRead) > resumeGap {
+		p.boot = now
+	}
+	p.lastRead = now
 	r := Reading{At: now, Source: SourceNone}
 	s, ok := p.sessions()
 	switch {

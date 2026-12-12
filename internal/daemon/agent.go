@@ -18,25 +18,48 @@ type AgentMsg struct {
 	Bye     bool           `json:"bye,omitempty"`
 }
 
+// Version is this binary's version (set by main). An agent must match it:
+// after `used update` the daemon runs the new binary while agents still run
+// the old one.
+var Version = "dev"
+
+// VersionHeader carries the agent's version on POST /v1/agent.
+const VersionHeader = "X-Used-Version"
+
+// Status codes an agent acts on.
+const (
+	AgentOutdated  = http.StatusUpgradeRequired // restart from the current binary
+	AgentDuplicate = http.StatusConflict        // the session has a live agent: exit
+)
+
 // agentStream accepts readings for the caller's own session only: the
-// session is looked up from the peer PID the OS reports, and on unix the
-// peer must be that session's user.
+// session is looked up from the peer PID the OS reports when it connected,
+// and on unix the peer must be that session's user.
 func (d *Daemon) agentStream(w http.ResponseWriter, r *http.Request) {
+	// The request body is an endless stream. Without these, replying early
+	// (refusals, "dropped") would make the server first try to drain it, and
+	// the reply would never reach the agent.
+	_ = http.NewResponseController(w).EnableFullDuplex()
+	w.Header().Set("Connection", "close")
 	if !d.cfg.System {
 		fail(w, http.StatusNotFound, "session agents connect to the system daemon (`used install --system`)")
 		return
 	}
+	if v := r.Header.Get(VersionHeader); v != Version {
+		fail(w, AgentOutdated, "agent "+v+" ≠ daemon "+Version+": restart the agent from the current binary")
+		return
+	}
 	peer := peerFrom(r.Context())
-	info, ok := osession.OfPID(peer.PID)
+	info, ok := sessionFrom(r.Context())
 	if !ok {
-		fail(w, http.StatusForbidden, "caller is not in an interactive session")
+		fail(w, http.StatusForbidden, "caller is not in an interactive session (as its user)")
 		return
 	}
-	if info.UID >= 0 && peer.UID != info.UID && !peer.Admin {
-		fail(w, http.StatusForbidden, "an agent must run as its session's user")
+	gen, ok := d.engine.AgentConnect(info)
+	if !ok {
+		fail(w, AgentDuplicate, "session "+info.ID+" already has an agent")
 		return
 	}
-	gen := d.engine.AgentConnect(info)
 	d.log.Info("agent connected", "session", info.ID, "pid", peer.PID, "remote", info.Remote)
 
 	clean := false
@@ -51,8 +74,11 @@ func (d *Daemon) agentStream(w http.ResponseWriter, r *http.Request) {
 			clean = true
 			break
 		}
-		if m.Reading != nil {
-			d.engine.AgentReading(info.ID, gen, *m.Reading)
+		if m.Reading != nil && !d.engine.AgentReading(info.ID, gen, *m.Reading) {
+			// Dropped (went stale): end the stream so the agent reconnects.
+			d.log.Info("agent stream replaced or stale, closing", "session", info.ID)
+			fail(w, http.StatusGone, "agent dropped: reconnect")
+			return
 		}
 	}
 	if d.engine.AgentGone(info.ID, gen) {

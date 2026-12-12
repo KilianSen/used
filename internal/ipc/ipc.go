@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 )
 
@@ -56,6 +57,39 @@ func Dial(ctx context.Context, path string) (net.Conn, error) {
 	}
 	var d net.Dialer
 	return d.DialContext(ctx, "unix", path)
+}
+
+// DialSystem connects to the system daemon and checks that root/SYSTEM is
+// serving it, so a user who opened the endpoint first can't pose as the
+// daemon (and receive the API token clients send).
+func DialSystem(ctx context.Context, path string) (net.Conn, error) {
+	c, err := Dial(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if os.Getenv("USED_SYSTEM_SOCKET") == "" { // a test endpoint run by a user
+		if srv := ServerOf(c); !srv.System {
+			c.Close()
+			return nil, fmt.Errorf("%s is served by process %d, which isn't root/SYSTEM: not using it", path, srv.PID)
+		}
+	}
+	return c, nil
+}
+
+// DialUser connects to a per-user daemon and, on unix, checks it runs as
+// this user: its socket may live in a shared directory like /tmp.
+func DialUser(ctx context.Context, path string) (net.Conn, error) {
+	c, err := Dial(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	if runtime.GOOS != "windows" { // Windows: the socket is in the user's own temp dir
+		if srv := ServerOf(c); srv.UID != os.Getuid() {
+			c.Close()
+			return nil, fmt.Errorf("%s is served by uid %d, not by you: not using it", path, srv.UID)
+		}
+	}
+	return c, nil
 }
 
 // Cleanup removes a socket file after the listener closed.

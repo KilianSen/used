@@ -137,7 +137,8 @@ func (d *Daemon) Run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	srv := &http.Server{Handler: d.routes(), ConnContext: withPeer}
+	srv := &http.Server{Handler: d.routes(), ConnContext: withPeer,
+		ReadHeaderTimeout: 10 * time.Second, MaxHeaderBytes: 64 << 10}
 	go func() { _ = srv.Serve(ln) }()
 	defer func() {
 		sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -217,6 +218,10 @@ func (d *Daemon) step() {
 	}
 	for _, s := range snap.Lost {
 		d.agentLost(s, "stopped reporting")
+	}
+	if !snap.SuspendedAt.IsZero() {
+		d.log.Info("machine slept", "from", snap.SuspendedAt.Format(time.RFC3339), "state", snap.SuspendedFrom)
+		d.hist.Record(history.Transition{At: snap.SuspendedAt, From: snap.SuspendedFrom, To: presence.Unused, Reasons: []string{"suspended"}})
 	}
 	if snap.Changed {
 		s := snap.Status

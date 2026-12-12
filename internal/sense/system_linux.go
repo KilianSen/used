@@ -10,8 +10,7 @@ import (
 
 // The system probe runs as root from boot. Hardware input comes from raw
 // evdev for every device (login screen included); the console session comes
-// from logind's seat0. Without readable input devices it falls back to that
-// session's IdleHint.
+// from logind's seat0. Without an input device it reports no input source.
 
 type linuxSystemProbe struct {
 	raw    *evdev
@@ -20,8 +19,8 @@ type linuxSystemProbe struct {
 
 func newSystemProbe(Options) (Probe, error) {
 	p := &linuxSystemProbe{}
-	p.raw, _ = startEvdev()
-	p.system, _ = dbus.ConnectSystemBus()
+	p.raw, _ = startEvdev()        // keeps rescanning for devices even if none yet
+	p.system, _ = dbus.SystemBus() // shared; reconnects if dbus restarts
 	return p, nil
 }
 
@@ -30,27 +29,18 @@ func (p *linuxSystemProbe) Read() (Reading, error) {
 	s, class := p.seatSession()
 	r.NoSession = !s.found || class == "greeter"
 	r.Locked, r.Remote = s.locked, s.remote
-	switch {
-	case p.raw != nil:
-		if p.raw.seen() {
-			r.Idle, r.Source = p.raw.idle(), SourceHID
-		}
-	case s.found:
-		r.Source = SourceLogind
-		if s.idleHint && s.idleSince > 0 {
-			r.Idle = time.Since(time.UnixMicro(int64(s.idleSince)))
-		}
+	// Only hardware input counts here. Without an input device to watch we
+	// report no source rather than logind's IdleHint: a desktop that never
+	// sets it (or an auto-logon before it does) would read as someone typing.
+	// Session agents still report input from inside their sessions.
+	if p.raw.usable() && p.raw.seen() {
+		r.Idle, r.Source = p.raw.idle(), SourceHID
 	}
 	r.Evidence = logindInhibitors(p.system)
 	return r, nil
 }
 
-func (p *linuxSystemProbe) Close() error {
-	if p.system != nil {
-		p.system.Close()
-	}
-	return nil
-}
+func (p *linuxSystemProbe) Close() error { return nil } // the shared bus stays open
 
 // seatSession is the session in the foreground on seat0, and its class
 // ("user", "greeter", …).

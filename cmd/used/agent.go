@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
@@ -17,9 +18,14 @@ import (
 	"github.com/KilianSen/used/internal/sense"
 )
 
-// giveUp: with no system daemon for this long the agent exits. The session
-// manager (systemd, launchd) or the Windows service starts it again.
-const giveUp = time.Minute
+// giveUp: with no system daemon for this long the agent exits (e.g. after
+// `used uninstall --system`). launchd or the Windows service start it again
+// if a daemon comes back; on Linux the next login does.
+const giveUp = 10 * time.Minute
+
+// reexecEnv marks an agent that already restarted for a version mismatch,
+// so a mismatch that a restart can't fix doesn't loop.
+const reexecEnv = "USED_AGENT_REEXEC"
 
 // cmdAgent runs in a login session and streams what it sees there (input,
 // lock, fullscreen, audio) to the system daemon, which can't see inside
@@ -48,6 +54,22 @@ func cmdAgent(cfg config.Config, args []string) error {
 		if ctx.Err() != nil {
 			return nil
 		}
+		var se *statusErr
+		if errors.As(err, &se) {
+			switch se.code {
+			case daemon.AgentDuplicate: // this session already has an agent
+				log.Info("another agent reports this session; exiting")
+				return nil
+			case daemon.AgentOutdated: // the daemon was updated; we're the old binary
+				if os.Getenv(reexecEnv) != "" {
+					return err
+				}
+				log.Info("daemon was updated; restarting from the current binary")
+				return restartAgent()
+			case http.StatusGone: // dropped after a stall: reconnect now
+				continue
+			}
+		}
 		if connected {
 			failingSince, backoff = time.Time{}, time.Second
 		} else if failingSince.IsZero() {
@@ -75,7 +97,7 @@ func streamReadings(ctx context.Context, c *client, probe sense.Probe) (connecte
 	pr, pw := io.Pipe()
 	done := make(chan error, 1)
 	go func() {
-		resp, err := c.sendBody("POST", "/v1/agent", pr)
+		resp, err := c.sendBody("POST", "/v1/agent", pr, daemon.VersionHeader, version)
 		if err == nil {
 			resp.Body.Close()
 		}

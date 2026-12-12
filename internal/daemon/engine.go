@@ -19,6 +19,10 @@ import (
 // and its session falls back to what the system probe sees.
 const agentStale = 5 * time.Second
 
+// suspendGap: a gap this long between ticks (which run every second) means
+// the machine was asleep or the daemon frozen.
+const suspendGap = 30 * time.Second
+
 // Filtered is evidence dropped because a workload caused it.
 type Filtered struct {
 	sense.Evidence
@@ -32,6 +36,10 @@ type Snapshot struct {
 	Ended    []workload.Lease `json:"-"`
 	Lost     []osession.Info  `json:"-"` // agents that went silent this tick
 	Changed  bool             `json:"-"`
+	// Suspended: the machine slept from SuspendedAt until this tick, while in
+	// state SuspendedFrom (not unused). Nobody used it meanwhile.
+	SuspendedAt   time.Time      `json:"-"`
+	SuspendedFrom presence.State `json:"-"`
 }
 
 // Engine is the probe → filter → state machine pipeline. The daemon ticks it
@@ -57,11 +65,20 @@ type Engine struct {
 }
 
 type agent struct {
-	info osession.Info
-	gen  uint64
-	m    *presence.Machine
-	last sense.Reading
-	at   time.Time // when last arrived; zero = nothing yet
+	info      osession.Info
+	gen       uint64
+	m         *presence.Machine
+	last      sense.Reading
+	at        time.Time // when last arrived; zero = nothing yet
+	connected time.Time
+}
+
+// live: reporting, or connected recently enough that it may still start.
+func (a *agent) live(now time.Time) bool {
+	if a.at.IsZero() {
+		return now.Sub(a.connected) <= agentStale
+	}
+	return now.Sub(a.at) <= agentStale
 }
 
 type overrideReq struct {
@@ -94,12 +111,18 @@ func (e *Engine) Tick() Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := r.At
-	if !e.lastTick.IsZero() && now.Sub(e.lastTick) > agentStale {
-		// We were suspended (sleep): agents were too, they aren't lost.
+	if !e.lastTick.IsZero() && now.Sub(e.lastTick) > suspendGap {
+		// We slept. Nobody used the machine meanwhile; on waking only input
+		// from now on counts, and the agents' last readings are from before
+		// (they slept too: not lost, just waiting for a fresh reading).
+		if e.cur.State != "" && e.cur.State != presence.Unused {
+			snap.SuspendedAt, snap.SuspendedFrom = e.lastTick, e.cur.State
+			e.cur.Previous, e.cur.State, e.cur.Since = e.cur.State, presence.Unused, e.lastTick
+		}
+		e.base.LatchAfter(now)
 		for _, a := range e.agents {
-			if !a.at.IsZero() {
-				a.at = now
-			}
+			a.m.LatchAfter(now)
+			a.at, a.connected = time.Time{}, now
 		}
 	}
 	e.lastTick = now
@@ -116,13 +139,13 @@ func (e *Engine) Tick() Snapshot {
 	slices.Sort(ids)
 	for _, id := range ids {
 		a := e.agents[id]
-		if a.at.IsZero() {
-			continue // connected, no reading yet
-		}
-		if now.Sub(a.at) > agentStale {
+		if !a.live(now) {
 			delete(e.agents, id)
 			snap.Lost = append(snap.Lost, a.info)
 			continue
+		}
+		if a.at.IsZero() {
+			continue // connected, no reading yet
 		}
 		ar := a.last
 		ar.Idle += now.Sub(a.at) // age the reading to now
@@ -196,11 +219,15 @@ func (e *Engine) SetOverride(mode string, d time.Duration, sticky bool) error {
 	return nil
 }
 
-// AgentConnect registers the agent for a session, replacing an older one,
-// and returns its generation for the calls below.
-func (e *Engine) AgentConnect(info osession.Info) uint64 {
+// AgentConnect registers the agent for a session and returns its generation
+// for the calls below. ok is false if the session already has a live agent:
+// one agent per session (a stale one is replaced).
+func (e *Engine) AgentConnect(info osession.Info) (gen uint64, ok bool) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
+	if a := e.agents[info.ID]; a != nil && a.live(e.clock()) {
+		return 0, false
+	}
 	e.gen++
 	m := presence.New(e.pcfg)
 	now := e.clock()
@@ -210,17 +237,22 @@ func (e *Engine) AgentConnect(info osession.Info) uint64 {
 	if e.ov != nil && e.base.OverrideMode() == e.ov.mode {
 		_ = m.SetOverride(e.ov.mode, e.ov.at, e.ov.d, e.ov.sticky)
 	}
-	e.agents[info.ID] = &agent{info: info, gen: e.gen, m: m}
-	return e.gen
+	e.agents[info.ID] = &agent{info: info, gen: e.gen, m: m, connected: now}
+	return e.gen, true
 }
 
 // AgentReading stores the latest reading from the agent of generation gen.
-func (e *Engine) AgentReading(session string, gen uint64, r sense.Reading) {
+// false: that agent was dropped (went stale or replaced); its stream should
+// end so the agent reconnects.
+func (e *Engine) AgentReading(session string, gen uint64, r sense.Reading) bool {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if a := e.agents[session]; a != nil && a.gen == gen {
-		a.last, a.at = r, e.clock()
+	a := e.agents[session]
+	if a == nil || a.gen != gen {
+		return false
 	}
+	a.last, a.at = r, e.clock()
+	return true
 }
 
 // AgentGone removes the agent if it's still the current one for its session.

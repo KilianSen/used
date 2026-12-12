@@ -5,14 +5,16 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
-
-	"github.com/KilianSen/used/internal/osession"
+	"syscall"
 )
 
 const (
-	systemUnit = "/etc/systemd/system/used.service"
-	agentUnit  = "/etc/systemd/user/used-agent.service" // every user's graphical session
+	systemUnit     = "/etc/systemd/system/used.service"
+	agentAutostart = "/etc/xdg/autostart/used-agent.desktop"
+	oldAgentUnit   = "/etc/systemd/user/used-agent.service" // v0.3.0
 )
 
 func systemBinary() string { return "/usr/local/bin/used" }
@@ -20,8 +22,6 @@ func systemBinary() string { return "/usr/local/bin/used" }
 func isAdmin() bool { return os.Geteuid() == 0 }
 
 func systemInstalled() bool { _, err := os.Stat(systemUnit); return err == nil }
-
-func protectDir(dir string) error { return os.Chmod(dir, 0o755) }
 
 func installSystem(exe string) (string, error) {
 	if _, err := exec.LookPath("systemctl"); err != nil {
@@ -61,51 +61,71 @@ WantedBy=multi-user.target
 		systemUnit, exe, agent, userInstallHint()), nil
 }
 
-// installAgent enables `used agent` in every user's graphical session and
-// starts it in the sessions that are already open.
+// installAgent registers `used agent` for every graphical login via XDG
+// autostart, which GNOME, KDE, Xfce, MATE, Cinnamon and LXQt all run; the
+// agent then starts inside the session it reports. (Tiling WMs need their
+// own autostart, e.g. `dex -a`.) Sessions already open get it at next login.
 func installAgent(exe string) (string, error) {
-	unit := fmt.Sprintf(`[Unit]
-Description=used session agent: reports this session to the used system daemon
-PartOf=graphical-session.target
-After=graphical-session.target
-
-[Service]
-ExecStart="%s" agent
-Restart=always
-RestartSec=10
-
-[Install]
-WantedBy=graphical-session.target
-`, strings.ReplaceAll(exe, `"`, `\"`))
-	if err := write(agentUnit, unit); err != nil {
+	removeOldAgentUnit()
+	entry := fmt.Sprintf(`[Desktop Entry]
+Type=Application
+Name=used agent
+Comment=Reports this session to the used system daemon
+Exec="%s" agent
+NoDisplay=true
+Terminal=false
+X-GNOME-Autostart-enabled=true
+`, strings.ReplaceAll(exe, `"`, `\\"`))
+	if err := write(agentAutostart, entry); err != nil {
 		return "", err
 	}
-	if err := run("systemctl", "--global", "enable", "used-agent.service"); err != nil {
-		return "", err
+	return "agent " + agentAutostart + " (every graphical login; open sessions get it at next login)", nil
+}
+
+// removeOldAgentUnit cleans up v0.3.0's systemd user unit for the agent.
+func removeOldAgentUnit() {
+	if _, err := os.Stat(oldAgentUnit); err == nil {
+		_ = run("systemctl", "--global", "disable", "used-agent.service")
+		_ = os.Remove(oldAgentUnit)
 	}
-	for _, s := range osession.List() {
-		_ = run("systemctl", "--user", "-M", s.User+"@", "daemon-reload")
-		_ = run("systemctl", "--user", "-M", s.User+"@", "restart", "used-agent.service")
-	}
-	return "agent " + agentUnit + " (every graphical session; logs journalctl --user -u used-agent)", nil
 }
 
 func uninstallSystem() (string, error) {
-	_ = run("systemctl", "--global", "disable", "used-agent.service")
-	for _, s := range osession.List() {
-		_ = run("systemctl", "--user", "-M", s.User+"@", "stop", "used-agent.service")
-	}
-	_ = os.Remove(agentUnit)
+	_ = os.Remove(agentAutostart)
+	removeOldAgentUnit()
+	stopped := stopAgents(systemBinary())
 	_ = run("systemctl", "disable", "--now", "used.service")
 	if err := os.Remove(systemUnit); err != nil && !os.IsNotExist(err) {
 		return "", err
 	}
 	_ = run("systemctl", "daemon-reload")
-	return "removed systemd units " + systemUnit + ", " + agentUnit, nil
+	return fmt.Sprintf("removed %s and %s (stopped %d session agent(s))", systemUnit, agentAutostart, stopped), nil
 }
 
-func startSystem() error { return run("systemctl", "start", "used.service") }
-func stopSystem() error  { return run("systemctl", "stop", "used.service") }
+// stopAgents asks every `used agent` running exe to exit (SIGTERM: it says
+// goodbye to the daemon first).
+func stopAgents(exe string) int {
+	n := 0
+	procs, _ := filepath.Glob("/proc/[0-9]*")
+	for _, dir := range procs {
+		target, err := os.Readlink(dir + "/exe")
+		if err != nil || strings.TrimSuffix(target, " (deleted)") != exe {
+			continue
+		}
+		args, _ := os.ReadFile(dir + "/cmdline")
+		if parts := strings.Split(string(args), "\x00"); len(parts) < 2 || parts[1] != "agent" {
+			continue
+		}
+		if pid, err := strconv.Atoi(filepath.Base(dir)); err == nil && syscall.Kill(pid, syscall.SIGTERM) == nil {
+			n++
+		}
+	}
+	return n
+}
+
+func startSystem() error   { return run("systemctl", "start", "used.service") }
+func stopSystem() error    { return run("systemctl", "stop", "used.service") }
+func restartSystem() error { return run("systemctl", "restart", "used.service") }
 
 // userInstallHint: a per-user install of the user who ran sudo is now
 // redundant, but its systemd user unit is theirs to remove.
