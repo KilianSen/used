@@ -5,7 +5,9 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -110,7 +112,38 @@ func uninstallSystem() (string, error) {
 	if err := s.Delete(); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("removed Windows service %q (its session agents exit within a minute)", serviceName), nil
+	n := stopAgents(systemBinary())
+	return fmt.Sprintf("removed Windows service %q (stopped %d session agent(s))", serviceName, n), nil
+}
+
+// stopAgents ends every process running exe (the session agents the service
+// started), so the binary can be deleted: Windows can't remove a running exe.
+func stopAgents(exe string) int {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPPROCESS, 0)
+	if err != nil {
+		return 0
+	}
+	defer windows.CloseHandle(snap)
+	n := 0
+	e := windows.ProcessEntry32{Size: uint32(unsafe.Sizeof(windows.ProcessEntry32{}))}
+	for err = windows.Process32First(snap, &e); err == nil; err = windows.Process32Next(snap, &e) {
+		if e.ProcessID == uint32(os.Getpid()) {
+			continue
+		}
+		h, err := windows.OpenProcess(windows.PROCESS_QUERY_LIMITED_INFORMATION|windows.PROCESS_TERMINATE, false, e.ProcessID)
+		if err != nil {
+			continue
+		}
+		buf := make([]uint16, windows.MAX_LONG_PATH)
+		size := uint32(len(buf))
+		if windows.QueryFullProcessImageName(h, 0, &buf[0], &size) == nil &&
+			strings.EqualFold(windows.UTF16ToString(buf[:size]), exe) &&
+			windows.TerminateProcess(h, 0) == nil {
+			n++
+		}
+		windows.CloseHandle(h)
+	}
+	return n
 }
 
 func startSystem() error {
