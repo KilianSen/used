@@ -349,6 +349,7 @@ macOS GPU attribution is `approximate`.
     "state": "present",
     "previous": "active",
     "since": "2026-10-27T18:39:12Z",
+    "last_used": "2026-10-27T18:39:12Z",
     "idle_seconds": 312,
     "input_source": "hid",
     "confidence": 0.85,
@@ -362,6 +363,9 @@ macOS GPU attribution is `approximate`.
 ```
 
 - `machine.id`: stable random ID generated at install (not hardware serials).
+- `presence.last_used`: last time the state was `active` or `present` (a
+  `hold` counts); `null` if not since the daemon started. Lets a receiver
+  answer "used since T?" from any single payload.
 - `user_hash`: salted hash of the username; plain usernames are opt-in.
 - App names in `reasons` (e.g. `fullscreen_3d:steam.exe`) are **opt-in**
   (`report.app_names = true`).
@@ -427,6 +431,7 @@ Both are for the person at the machine; neither changes what is reported.
 GET  /v1/status              current state + metrics
 GET  /v1/events              NDJSON stream of events
 GET  /v1/explain             signals, rule matches, timers — why we're in this state
+GET  /v1/history?since=T     transitions since T + "was it used?" summary (§6.8)
 POST /v1/workloads …         see §4.2
 POST /v1/override            { "mode": "hold" | "release", "for": "2h" }
 GET  /metrics                Prometheus exposition (optional, can bind TCP)
@@ -443,6 +448,8 @@ processes cannot register leases — unless `workloads.allow_user_leases`.
 used status [--json]        one-shot state
 used watch  [--json]        live stream
 used explain                human-readable decision trace
+used history [--since D|T] [--json] [--exit-code]
+                            was it used since T? exit 0 no, 3 yes, 4 unknown
 used exec --tag T -- cmd    run as ignored workload
 used hold [--for D] / used release [--for D]
 used install / uninstall    register daemon + session agent
@@ -450,6 +457,33 @@ used update [--check]       self-update from GitHub releases (checksum-verified)
 used config check           validate config, list rule warnings
 used version
 ```
+
+### 6.8 History
+
+For "wake the machine, run a job, power it off unless someone used it in
+between". The daemon keeps its state transitions (in memory, bounded,
+since daemon start) and answers for a window:
+
+```json
+GET /v1/history?since=2h          (or an RFC 3339 time; empty = since daemon start)
+{
+  "since": "…", "until": "…",
+  "covered_from": "…",            // earliest time the log knows the state
+  "complete": true,               // covered_from <= since
+  "used": false,                  // active or present at any point (hold counts)
+  "used_seconds": 0,
+  "first_used_at": null, "last_used_at": null,
+  "state_at_since": "unused",
+  "transitions": [{ "at": "…", "from": "unused", "to": "active", "reasons": ["input"] }]
+}
+```
+
+- `complete: false` means the window starts before the daemon did: use
+  before that is unknown. `used` then covers only the known part.
+- `used history --exit-code` is meant for shutdown scripts: anything but 0
+  (used, unknown, daemon not running) means "don't power off".
+- Pushed consumers don't need this: `presence.last_used` in every payload
+  carries the same answer.
 
 ---
 
@@ -634,7 +668,9 @@ Done (first cut):
   stream, signed webhooks with backoff, MQTT (retained state/status,
   last will, Home Assistant discovery), `daemon.started` event, desktop
   notifications, `used tray`.
-- CLI: `status`, `watch`, `explain`, `daemon`, `exec`, `hold`, `release`,
+- `history`: in-memory transition log, `GET /v1/history`, `used history`,
+  `presence.last_used` in every payload.
+- CLI: `status`, `watch`, `history`, `explain`, `daemon`, `exec`, `hold`, `release`,
   `auto`, `install`, `uninstall`, `config`.
 
 Deviations from the sections above, for now:

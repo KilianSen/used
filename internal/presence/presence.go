@@ -48,6 +48,7 @@ type Status struct {
 	State       State            `json:"state"`
 	Previous    State            `json:"previous,omitempty"`
 	Since       time.Time        `json:"since"`
+	LastUsed    *time.Time       `json:"last_used"` // last time active or present (a hold counts); null = not since start
 	IdleSeconds int64            `json:"idle_seconds"`
 	InputSource string           `json:"input_source"`
 	Locked      bool             `json:"locked"`
@@ -159,6 +160,10 @@ func (m *Machine) Update(r sense.Reading) (s Status, changed bool) {
 		}
 	}
 	m.st.State = state
+	if state != Unused {
+		t := r.At
+		m.st.LastUsed = &t
+	}
 	m.st.IdleSeconds = int64(r.Idle / time.Second)
 	m.st.InputSource = r.Source
 	m.st.Locked, m.st.Remote = r.Locked, r.Remote

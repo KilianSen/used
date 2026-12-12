@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/KilianSen/used/internal/config"
 	"github.com/KilianSen/used/internal/daemon"
+	"github.com/KilianSen/used/internal/history"
 	"github.com/KilianSen/used/internal/install"
 )
 
@@ -30,6 +32,7 @@ type command struct {
 var commands = map[string]command{
 	"status":    {"[--json]                 current state (asks the daemon, else reads once)", cmdStatus},
 	"watch":     {"[--json]                 follow state changes", cmdWatch},
+	"history":   {"[--since D] [--json]     was it used since D? (default: daemon start)", cmdHistory},
 	"explain":   {"                         why the machine is in its current state", cmdExplain},
 	"daemon":    {"                         run in the foreground: probe, API, webhooks", cmdDaemon},
 	"exec":      {"--tag T [--ttl D] -- cmd run cmd as a workload `used` ignores", cmdExec},
@@ -44,7 +47,7 @@ var commands = map[string]command{
 	"version":   {"                         print version", func(config.Config, []string) error { fmt.Println("used", version); return nil }},
 }
 
-var order = []string{"status", "watch", "explain", "exec", "hold", "release", "auto", "daemon", "tray", "install", "update", "uninstall", "config", "version"}
+var order = []string{"status", "watch", "history", "explain", "exec", "hold", "release", "auto", "daemon", "tray", "install", "update", "uninstall", "config", "version"}
 
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "-h" || os.Args[1] == "--help" || os.Args[1] == "help" {
@@ -138,6 +141,29 @@ func cmdWatch(cfg config.Config, args []string) error {
 		}
 		time.Sleep(time.Second)
 	}
+}
+
+func cmdHistory(cfg config.Config, args []string) error {
+	fs := flags("history")
+	since := fs.String("since", "", "window start: a duration (2h) or RFC 3339 time; default: since the daemon started")
+	asJSON := fs.Bool("json", false, "print JSON")
+	code := fs.Bool("exit-code", false, "exit 0 if nobody used the machine, 3 if someone did, 4 if the history doesn't cover the window")
+	_ = fs.Parse(args)
+
+	var rep history.Report
+	if err := dial(cfg).get("/v1/history?since="+url.QueryEscape(*since), &rep); err != nil {
+		return err
+	}
+	_ = show(*asJSON, rep, func() { printHistory(rep) })
+	switch {
+	case !*code:
+		return nil
+	case rep.Used:
+		return exitCode(3)
+	case !rep.Complete:
+		return exitCode(4)
+	}
+	return nil
 }
 
 func cmdExplain(cfg config.Config, args []string) error {

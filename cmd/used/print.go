@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/KilianSen/used/internal/daemon"
+	"github.com/KilianSen/used/internal/history"
 	"github.com/KilianSen/used/internal/metrics"
 	"github.com/KilianSen/used/internal/presence"
 	"github.com/KilianSen/used/internal/workload"
@@ -54,6 +55,9 @@ func printStatus(s presence.Status, m *metrics.Sample, leases []workload.Lease) 
 	fmt.Printf("%s  since %s · confidence %.2f\n", badge(s.State), s.Since.Local().Format("15:04:05"), s.Confidence)
 	row("input", fmt.Sprintf("idle %s via %s", time.Duration(s.IdleSeconds)*time.Second, s.InputSource))
 	row("why", strings.Join(s.Reasons, ", "))
+	if s.State == presence.Unused && s.LastUsed != nil {
+		row("last used", fmt.Sprintf("%s (%s ago)", s.LastUsed.Local().Format("Jan 2 15:04:05"), ago(*s.LastUsed)))
+	}
 	if len(s.Evidence) > 0 {
 		var ev []string
 		for _, e := range s.Evidence {
@@ -97,6 +101,37 @@ func printTransition(at time.Time, s presence.Status) {
 	}
 	fmt.Printf("%s  %-7s → %s  %s\n", dim(at.Local().Format("15:04:05")), from, badge(s.State),
 		dim(fmt.Sprintf("%s · idle %ds via %s", strings.Join(s.Reasons, ","), s.IdleSeconds, s.InputSource)))
+}
+
+func printHistory(r history.Report) {
+	verdict := badge(presence.Unused) + "  not used"
+	if r.Used {
+		verdict = badge(presence.Active) + "  used"
+	}
+	fmt.Printf("%s  %s → %s\n", verdict, r.Since.Local().Format("Jan 2 15:04:05"), r.Until.Local().Format("15:04:05"))
+	if r.Used {
+		row("time", fmt.Sprintf("%s active or present, first %s, last %s",
+			time.Duration(r.UsedSeconds)*time.Second, r.FirstUsedAt.Local().Format("15:04:05"), r.LastUsedAt.Local().Format("15:04:05")))
+	}
+	switch {
+	case r.CoveredFrom == nil:
+		row("coverage", paint("33", "⚠ nothing recorded yet"))
+	case !r.Complete:
+		row("coverage", paint("33", "⚠ history starts "+r.CoveredFrom.Local().Format("Jan 2 15:04:05")+" (daemon start); earlier use is unknown"))
+	default:
+		row("coverage", "complete")
+	}
+	for _, t := range r.Transitions {
+		from := string(t.From)
+		if from == "" {
+			from = "start"
+		}
+		fmt.Printf("  %s  %-7s → %s  %s\n", dim(t.At.Local().Format("Jan 2 15:04:05")), from, badge(t.To), dim(strings.Join(t.Reasons, ",")))
+	}
+}
+
+func ago(t time.Time) string {
+	return time.Since(t).Round(time.Second).String()
 }
 
 func printEventLine(line []byte) {

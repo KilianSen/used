@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/KilianSen/used/internal/history"
 	"github.com/KilianSen/used/internal/workload"
 )
 
@@ -45,6 +46,15 @@ func (d *Daemon) routes() http.Handler {
 		reply(w, http.StatusOK, Explain{Snapshot: snap, Leases: d.reg.Leases(), Rules: d.cfg.Ignore, Config: d.cfg.Presence})
 	})
 	mux.HandleFunc("GET /v1/events", d.stream)
+	mux.HandleFunc("GET /v1/history", func(w http.ResponseWriter, r *http.Request) {
+		now := time.Now().UTC()
+		since, err := history.ParseSince(r.URL.Query().Get("since"), now)
+		if err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		reply(w, http.StatusOK, d.hist.Query(since, now))
+	})
 	mux.HandleFunc("POST /v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
 		d.log.Info("shutdown requested")
 		w.WriteHeader(http.StatusNoContent)

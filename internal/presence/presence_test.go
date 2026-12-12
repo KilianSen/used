@@ -101,3 +101,22 @@ func TestOverrides(t *testing.T) {
 		t.Fatalf("input after release should end it: got %s", got)
 	}
 }
+
+func TestLastUsed(t *testing.T) {
+	t0 := time.Date(2026, 10, 27, 9, 0, 0, 0, time.UTC)
+	m := New(cfg)
+	read := func(at, idle time.Duration) Status {
+		s, _ := m.Update(sense.Reading{At: t0.Add(at), Idle: idle, Source: sense.SourceHID})
+		return s
+	}
+	if s := read(0, time.Hour); s.LastUsed != nil {
+		t.Fatalf("never used: last_used = %v", s.LastUsed)
+	}
+	read(time.Minute, 0)
+	if s := read(5*time.Minute, 4*time.Minute); s.State != Present || !s.LastUsed.Equal(t0.Add(5*time.Minute)) {
+		t.Fatalf("present: %s, last_used = %v", s.State, s.LastUsed)
+	}
+	if s := read(20*time.Minute, 19*time.Minute); s.State != Unused || !s.LastUsed.Equal(t0.Add(5*time.Minute)) {
+		t.Fatalf("unused keeps the last used tick: %s, last_used = %v", s.State, s.LastUsed)
+	}
+}

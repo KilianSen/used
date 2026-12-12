@@ -29,6 +29,7 @@ go build -o used ./cmd/used && ./used install
 ./used daemon            # run: API socket + webhooks + MQTT
 ./used watch             # follow transitions
 ./used explain           # why is it in this state?
+./used history --since 2h --exit-code   # anyone here? 0 no, 3 yes, 4 unknown
 ./used exec --tag job-7 -- ./render.sh
 ./used hold --for 2h     # I'm here, don't schedule
 ./used tray              # menu-bar / tray icon with hold and release

@@ -18,6 +18,7 @@ import (
 
 	"github.com/KilianSen/used/internal/bus"
 	"github.com/KilianSen/used/internal/config"
+	"github.com/KilianSen/used/internal/history"
 	"github.com/KilianSen/used/internal/metrics"
 	"github.com/KilianSen/used/internal/mqtt"
 	"github.com/KilianSen/used/internal/notify"
@@ -59,6 +60,7 @@ type Daemon struct {
 	reg     *workload.Registry
 	metrics *metrics.Collector
 	bus     *bus.Bus
+	hist    *history.Log
 	machine MachineInfo
 	seq     atomic.Uint64
 
@@ -89,7 +91,7 @@ func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
 	host, _ := os.Hostname()
 	return &Daemon{
 		cfg: cfg, log: log, engine: engine, reg: reg,
-		metrics: metrics.NewCollector(), bus: bus.New(),
+		metrics: metrics.NewCollector(), bus: bus.New(), hist: history.New(history.DefaultMax),
 		machine: MachineInfo{ID: config.MachineID(), Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH, Labels: cfg.Report.Labels},
 	}, nil
 }
@@ -172,6 +174,7 @@ func (d *Daemon) step() {
 	}
 	if snap.Changed {
 		s := snap.Status
+		d.hist.Record(history.Transition{At: s.Since, From: s.Previous, To: s.State, Reasons: s.Reasons})
 		d.log.Info("state changed", "from", s.Previous, "to", s.State, "reasons", strings.Join(s.Reasons, ","))
 		d.publish("state.changed", nil)
 	}
