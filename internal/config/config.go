@@ -54,6 +54,9 @@ type Config struct {
 		Heartbeat time.Duration     `toml:"heartbeat"`
 		AppNames  bool              `toml:"app_names"`
 		Labels    map[string]string `toml:"labels"`
+		// Absolute adds machine units (cores busy, bytes) next to every
+		// load fraction in the payload's metrics.
+		Absolute bool `toml:"absolute"`
 	} `toml:"report"`
 	Webhook []webhook.Config `toml:"webhook"`
 	MQTT    mqtt.Config      `toml:"mqtt"`

@@ -6,6 +6,7 @@ package metrics
 
 import (
 	"runtime"
+	"strings"
 	"time"
 
 	"github.com/shirou/gopsutil/v4/cpu"
@@ -15,10 +16,31 @@ import (
 )
 
 // Bucket is CPU and GPU in percent of the whole machine, memory as a fraction of RAM.
+// With absolute values on (report.absolute), it also carries the same load in
+// machine units, so a receiver needn't know the machine's capacity.
 type Bucket struct {
 	CPU     float64 `json:"cpu"`
 	GPU     float64 `json:"gpu"`
 	MemUsed float64 `json:"mem_used"`
+
+	CPUCores    *float64 `json:"cpu_cores,omitempty"`     // logical CPUs busy (cpu% × threads)
+	MemBytes    *uint64  `json:"mem_bytes,omitempty"`     // resident memory
+	GPUMemBytes *uint64  `json:"gpu_mem_bytes,omitempty"` // VRAM in use (total bucket only: no per-process VRAM)
+}
+
+// Capacity is what the machine has: the denominators of the fractions.
+type Capacity struct {
+	CPUThreads int      `json:"cpu_threads"`
+	CPUCores   int      `json:"cpu_cores,omitempty"` // physical, when known
+	CPUModel   string   `json:"cpu_model,omitempty"`
+	MemBytes   uint64   `json:"mem_bytes"`
+	SwapBytes  uint64   `json:"swap_bytes,omitempty"`
+	GPUs       []GPUCap `json:"gpus,omitempty"`
+}
+
+type GPUCap struct {
+	Name     string `json:"name,omitempty"`
+	MemBytes uint64 `json:"mem_bytes,omitempty"` // VRAM, when the OS reports it
 }
 
 type Workload struct {
@@ -34,6 +56,7 @@ type Sample struct {
 	Load1    float64  `json:"load1,omitempty"`
 	MemTotal uint64   `json:"mem_total"`
 	CPUs     int      `json:"cpus"`
+	Capacity Capacity `json:"capacity"`
 	// Attribution says how the user/workload split was made for GPU:
 	// "exact" (per-process counters) or "none" (all GPU load counts as user).
 	Attribution struct {
@@ -46,15 +69,28 @@ type OwnerFunc func(pid int) (tag string, ok bool)
 
 // Collector keeps per-process CPU times between samples to compute rates.
 type Collector struct {
-	prevCPU map[int32]float64
-	prevAt  time.Time
-	gpu     gpuReader
+	prevCPU  map[int32]float64
+	prevAt   time.Time
+	gpu      gpuReader
+	absolute bool
+	static   Capacity // CPU part, read once
 }
 
-func NewCollector() *Collector {
+// NewCollector: absolute adds machine-unit values to every bucket.
+func NewCollector(absolute bool) *Collector {
 	_, _ = cpu.Percent(0, false) // prime: the next call measures since now
-	c := &Collector{prevCPU: map[int32]float64{}, gpu: newGPUReader()}
+	c := &Collector{prevCPU: map[int32]float64{}, gpu: newGPUReader(), absolute: absolute}
 	c.gpu.read() // prime rate counters
+	c.static.CPUThreads = runtime.NumCPU()
+	if n, err := cpu.Counts(true); err == nil && n > 0 {
+		c.static.CPUThreads = n // machine-wide, like cpu% (NumCPU follows process affinity)
+	}
+	if n, err := cpu.Counts(false); err == nil && n > 0 {
+		c.static.CPUCores = n
+	}
+	if info, err := cpu.Info(); err == nil && len(info) > 0 {
+		c.static.CPUModel = strings.TrimSpace(info[0].ModelName)
+	}
 	return c
 }
 
@@ -64,9 +100,10 @@ func (c *Collector) Collect(owner OwnerFunc) Sample {
 	if pct, err := cpu.Percent(0, false); err == nil && len(pct) > 0 {
 		s.Total.CPU = round1(pct[0])
 	}
+	var usedBytes uint64
 	vm, err := mem.VirtualMemory()
 	if err == nil {
-		s.MemTotal = vm.Total
+		s.MemTotal, usedBytes = vm.Total, vm.Used
 		s.Total.MemUsed = round3(vm.UsedPercent / 100)
 	}
 	if l, err := load.Avg(); err == nil {
@@ -86,7 +123,49 @@ func (c *Collector) Collect(owner OwnerFunc) Sample {
 		GPU:     round1(max(0, s.Total.GPU-s.Workload.GPU)),
 		MemUsed: round3(max(0, s.Total.MemUsed-s.Workload.MemUsed)),
 	}
+	s.Capacity = c.capacity(s.MemTotal, gpus)
+	if c.absolute {
+		c.addAbsolute(&s, usedBytes, gpus)
+	}
 	return s
+}
+
+func (c *Collector) capacity(memTotal uint64, gpus []GPU) Capacity {
+	cp := c.static
+	cp.MemBytes = memTotal
+	if sw, err := mem.SwapMemory(); err == nil {
+		cp.SwapBytes = sw.Total
+	}
+	for _, g := range gpus {
+		cp.GPUs = append(cp.GPUs, GPUCap{Name: g.Name, MemBytes: g.MemTotal})
+	}
+	return cp
+}
+
+// addAbsolute fills the machine-unit fields. Memory is derived from the
+// fractions for user and workload (they're split that way), so the three
+// buckets stay consistent: user + workload = total.
+func (c *Collector) addAbsolute(s *Sample, usedBytes uint64, gpus []GPU) {
+	threads := float64(s.Capacity.CPUThreads)
+	abs := func(b *Bucket, memBytes uint64) {
+		cores := round2(b.CPU / 100 * threads)
+		b.CPUCores, b.MemBytes = &cores, &memBytes
+	}
+	frac := func(f float64) uint64 { return uint64(f * float64(s.MemTotal)) }
+	abs(&s.Total, usedBytes)
+	var vram uint64
+	for _, g := range gpus {
+		vram += g.MemUsed
+	}
+	if vram > 0 {
+		s.Total.GPUMemBytes = &vram
+	}
+	abs(&s.Workload.Bucket, frac(s.Workload.MemUsed))
+	abs(&s.User, usedBytes-min(usedBytes, frac(s.Workload.MemUsed)))
+	for tag, b := range s.Workload.ByTag {
+		abs(&b, frac(b.MemUsed))
+		s.Workload.ByTag[tag] = b
+	}
 }
 
 func (c *Collector) workload(owner OwnerFunc, memTotal float64, gpuPID map[int]float64, nGPU int) Workload {
@@ -136,4 +215,5 @@ func (c *Collector) workload(owner OwnerFunc, memTotal float64, gpuPID map[int]f
 }
 
 func round1(f float64) float64 { return float64(int64(f*10+0.5)) / 10 }
+func round2(f float64) float64 { return float64(int64(f*100+0.5)) / 100 }
 func round3(f float64) float64 { return float64(int64(f*1000+0.5)) / 1000 }

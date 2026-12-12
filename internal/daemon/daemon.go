@@ -119,7 +119,7 @@ func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
 	host, _ := os.Hostname()
 	return &Daemon{
 		cfg: cfg, log: log, engine: engine, reg: reg,
-		metrics: metrics.NewCollector(), bus: bus.New(), hist: history.New(history.DefaultMax),
+		metrics: metrics.NewCollector(cfg.Report.Absolute), bus: bus.New(), hist: history.New(history.DefaultMax),
 		machine: MachineInfo{ID: cfg.MachineID(), Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH, Labels: cfg.Report.Labels},
 	}, nil
 }

@@ -328,6 +328,12 @@ latest + short window aggregates (avg / p95 over the heartbeat interval).
 | Thermal  | CPU/GPU temps, throttling state                                        | gopsutil sensors, IOKit thermal state, WMI |
 | Power    | AC/battery, battery %, lid, power draw where available                 | IOPowerSources, `GetSystemPowerStatus`, UPower/sysfs |
 
+Next to the fractions, every payload carries `metrics.capacity`: CPU
+threads and physical cores, CPU model, RAM, swap and each GPU's VRAM (when
+the OS reports it). With `[report] absolute = true` every bucket also
+carries machine units: `cpu_cores` (logical CPUs busy), `mem_bytes`, and on
+the total `gpu_mem_bytes`.
+
 Every resource metric is reported three ways:
 
 ```json
@@ -572,6 +578,7 @@ allow_user_leases = false          # system daemon: let any user register their 
 heartbeat = "60s"
 app_names = false                  # include app-provided detail strings in evidence
 labels    = { site = "office-a" }
+absolute  = false                  # also report load in machine units (cores, bytes)
 
 [[webhook]]
 url     = "https://scheduler.internal/hooks/used"
