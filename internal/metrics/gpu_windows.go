@@ -76,7 +76,7 @@ func (g *pdhGPU) read() ([]GPU, map[int]float64) {
 	for k, v := range perEngine {
 		a := byAdapter[k.luid]
 		if a == nil {
-			a = &GPU{Name: k.luid}
+			a = &GPU{Name: k.luid, perPID: true} // GPU Engine counters are per process
 			byAdapter[k.luid] = a
 		}
 		a.Util = min(100, max(a.Util, v))

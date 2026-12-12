@@ -54,7 +54,7 @@ func agentPlistXML(exe string) string {
 	<array><string>%s</string><string>agent</string></array>
 	<key>LimitLoadToSessionType</key><string>Aqua</string>
 	<key>RunAtLoad</key><true/>
-	<key>KeepAlive</key><true/>
+	<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 	<key>ThrottleInterval</key><integer>10</integer>
 </dict>
 </plist>
@@ -93,14 +93,21 @@ func bootout(target string) {
 	}
 }
 
+// userInstallHint removes the invoking user's per-user install (it would
+// only step aside for the service at every login) or says how to.
 func userInstallHint() string {
 	dir := invokingUserConfigDir() // …/Library/Application Support
-	if dir == "" {
+	uid := os.Getenv("SUDO_UID")
+	if dir == "" || uid == "" {
 		return ""
 	}
 	agent := filepath.Join(filepath.Dir(filepath.Dir(dir)), "Library", "LaunchAgents", label+".plist")
 	if _, err := os.Stat(agent); err != nil {
 		return ""
 	}
-	return "\n  note  a per-user install exists too; remove it with `used uninstall` (without sudo)"
+	bootout("gui/" + uid + "/" + label)
+	if err := os.Remove(agent); err != nil {
+		return "\n  note  a per-user install exists too; remove it with `used uninstall` (without sudo)"
+	}
+	return "\n  removed your per-user install (" + agent + ")"
 }

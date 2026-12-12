@@ -129,13 +129,22 @@ func restartSystem() error { return run("systemctl", "restart", "used.service") 
 
 // userInstallHint: a per-user install of the user who ran sudo is now
 // redundant, but its systemd user unit is theirs to remove.
+// userInstallHint removes the invoking user's per-user install (it would
+// only step aside for the service at every login) or says how to.
 func userInstallHint() string {
 	dir := invokingUserConfigDir()
-	if dir == "" {
+	user := os.Getenv("SUDO_USER")
+	unit := dir + "/systemd/user/used.service"
+	if dir == "" || user == "" {
 		return ""
 	}
-	if _, err := os.Stat(dir + "/systemd/user/used.service"); err != nil {
+	if _, err := os.Stat(unit); err != nil {
 		return ""
 	}
-	return "\n  note  a per-user install exists too; remove it with `used uninstall` (without sudo)"
+	_ = run("systemctl", "--user", "-M", user+"@", "disable", "--now", "used.service") // systemd 248+
+	if err := os.Remove(unit); err != nil {
+		return "\n  note  a per-user install exists too; remove it with `used uninstall` (without sudo)"
+	}
+	_ = run("systemctl", "--user", "-M", user+"@", "daemon-reload")
+	return "\n  removed " + user + "'s per-user install (" + unit + ")"
 }

@@ -36,7 +36,7 @@ func plist(exe, logPath string, args ...string) string {
 	<key>ProgramArguments</key>
 	<array>%s</array>
 	<key>RunAtLoad</key><true/>
-	<key>KeepAlive</key><true/>
+	<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>
 	<key>StandardErrorPath</key><string>%s</string>
 	<key>StandardOutPath</key><string>%s</string>
 </dict>

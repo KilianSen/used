@@ -27,10 +27,9 @@ used install --system                        # Windows, from an elevated prompt
 
 It copies the binary to `/usr/local/bin` or `%ProgramFiles%\used`, and your
 config and machine ID to the system dir (`/etc/used`,
-`/Library/Application Support/used`, `%ProgramData%\used`). On Windows it
-removes your per-user autostart; on Linux and macOS remove it with
-`used uninstall` (without sudo). `used uninstall --system` removes the
-service and keeps the system dir.
+`/Library/Application Support/used`, `%ProgramData%\used`), and removes your
+per-user install (a leftover one just steps aside). `used uninstall
+--system` removes the service and keeps the system dir.
 
 The service starts a small `used agent` in every login session, which sees
 input, lock, fullscreen and audio there (Windows: started by the service;
@@ -98,9 +97,8 @@ Every payload reports load as fractions of the machine plus its capacity
 load in machine units too (`cpu_cores`, `mem_bytes`, `gpu_mem_bytes`).
 
 Desktop notifications (workload started here, welcome back, holds) are
-`[notify] enabled = true`. The daemon process shows them itself, so they are
-meant for the per-user install; the system service runs outside any desktop
-session.
+`[notify] enabled = true`. With the system service they appear in every
+session through its agent.
 
 See [DESIGN.md](DESIGN.md) for the model, architecture, payload, API,
 config reference and what is not built yet.

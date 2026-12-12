@@ -6,6 +6,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io/fs"
 	"log/slog"
 	"net/url"
 	"os"
@@ -33,7 +34,7 @@ type command struct {
 var commands = map[string]command{
 	"status":    {"[--json]                 current state (asks the daemon, else reads once)", cmdStatus},
 	"watch":     {"[--json]                 follow state changes", cmdWatch},
-	"history":   {"[--since D] [--json]     was it used since D? (default: daemon start)", cmdHistory},
+	"history":   {"[--since D] [--exit-code] was it used since D? (exit 0 no, 3 yes, 4 unknown)", cmdHistory},
 	"explain":   {"                         why the machine is in its current state", cmdExplain},
 	"daemon":    {"[--system]               run in the foreground: probe, API, webhooks", cmdDaemon},
 	"agent":     {"                         report this login session to the system daemon (started for you)", cmdAgent},
@@ -208,8 +209,13 @@ func cmdDaemon(cfg config.Config, args []string) error {
 		if cfg, err = config.LoadSystem(); err != nil {
 			return err
 		}
-	} else if dial(cfg).get("/v1/status", &daemon.Event{}) == nil {
-		return errors.New("a used daemon is already running (system service or per-user); see `used status`")
+	} else if daemon.SystemRunning() {
+		// Exit 0: a per-user autostart (systemd Restart=on-failure, launchd
+		// KeepAlive on failure) must not keep restarting next to the service.
+		fmt.Fprintln(os.Stderr, "used: the system daemon is running; a per-user daemon isn't needed")
+		return nil
+	} else if userClient(cfg).get("/v1/status", &daemon.Event{}) == nil {
+		return errors.New("a used daemon is already running for you; see `used status`")
 	}
 	out := os.Stderr
 	if *logPath != "" {
@@ -332,10 +338,26 @@ func waitForDaemon(cfg config.Config) error {
 	return errors.New("installed, but the daemon did not come up within 5s; check the logs")
 }
 
+// cmdConfig prints the effective config: the system daemon's when the
+// system service is installed (it's the one that runs), else this user's.
 func cmdConfig(cfg config.Config, _ []string) error {
+	if install.SystemInstalled() {
+		fmt.Println("# system daemon:", config.SystemPath())
+		fmt.Println("# socket:", config.SystemSocket(), "· token:", config.TokenPath())
+		sys, err := config.LoadSystem()
+		if errors.Is(err, fs.ErrPermission) {
+			fmt.Println("# (readable by root/administrators only: it may hold secrets)")
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		fmt.Println()
+		return toml.NewEncoder(os.Stdout).Encode(sys)
+	}
 	fmt.Println("#", config.Path())
 	fmt.Println("# socket:", cfg.SocketPath())
-	fmt.Println("# system daemon:", config.SystemPath(), "·", config.SystemSocket(), "· token", config.TokenPath())
+	fmt.Println("# a system install would use", config.SystemPath())
 	fmt.Println()
 	return toml.NewEncoder(os.Stdout).Encode(cfg)
 }

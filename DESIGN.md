@@ -230,17 +230,21 @@ to every machine, including agents that connect later.
   After `used update` the daemon runs the new binary, so old agents restart:
   on Linux/macOS the agent re-executes the binary at its path; on Windows it
   exits and the service starts a new one.
+- **Two-way stream.** The daemon answers on the same request with NDJSON
+  lines: first the agent's options (`linux_raw_input` from the system
+  config, which agents can't read), then notifications to show in that
+  session (§6.5), or `reconnect`.
 - **Staleness.** An agent sends a reading every second. One that is silent
-  for 5 s is dropped, its stream is closed (`410`) so it reconnects, and its
-  session falls back to the system probe.
+  for 5 s is dropped and told to reconnect, and its session falls back to
+  the system probe.
 - **`agent.lost`** is published when an agent's stream ends without its
   goodbye (`{"bye": true}`, sent on SIGTERM/interrupt), or it goes stale,
   while its session still exists. A logout (session gone) and sleep don't
   count.
-- Agents reconnect with backoff (1 s, doubling, max 30 s) and exit after
-  10 minutes without a system daemon (e.g. after `used uninstall --system`).
-  launchd and the Windows service start them again once a daemon is back;
-  on Linux the next login does.
+- Agents reconnect with backoff (1 s, doubling, max 60 s) and never give
+  up while their session lasts; uninstall stops them. An agent the daemon
+  refuses (`403`, e.g. a fast-user-switched macOS session) asks again once
+  a minute, so it takes over when its session comes to the front.
 
 Starting agents, per OS:
 
@@ -248,7 +252,7 @@ Starting agents, per OS:
 |---------|------------------|
 | Windows | The service starts `used agent` in every session with a user (console and RDP) via `WTSQueryUserToken` + `CreateProcessAsUser`, without a window. It checks every 5 s; a session without an agent gets one, retried at most every 30 s per session. After the service (re)starts it waits 10 s first, so agents still running from before can reconnect instead of being duplicated. Only LocalSystem may do this; otherwise it logs that agents must be started by hand. |
 | Linux   | XDG autostart entry `/etc/xdg/autostart/used-agent.desktop`, run at graphical login by GNOME, KDE, Xfce, MATE, Cinnamon and LXQt. Tiling WMs need their own autostart (e.g. `dex -a`). Sessions already open get the agent at their next login (or run `used agent` by hand). |
-| macOS   | LaunchAgent `/Library/LaunchAgents/io.github.kiliansen.used.agent.plist` (`LimitLoadToSessionType = Aqua`, `KeepAlive`). The install also starts it in the session already open. Only the console session is tracked; agents in fast-user-switched background sessions are refused. |
+| macOS   | LaunchAgent `/Library/LaunchAgents/io.github.kiliansen.used.agent.plist` (`LimitLoadToSessionType = Aqua`, restarted only after a failure). The install also starts it in the session already open. Only the console session is tracked; agents in fast-user-switched background sessions are refused. |
 
 PID → session (to accept an agent only for its own session, and to allow
 holds from a session): Windows `ProcessIdToSessionId`; Linux logind
@@ -447,6 +451,11 @@ percent of the whole machine, memory a fraction of RAM:
 }
 ```
 
+`attribution.gpu`: `exact` when every GPU's load is split by process,
+`partial` when only some are (Linux: NVIDIA via NVML next to AMD/Intel,
+whose load all counts as user), `none` otherwise. All CPU percentages and
+`cpus` use the machine's logical CPU count (not the process affinity).
+
 - `capacity` is in every payload: the denominators of the fractions. GPU
   VRAM is there when the OS reports it (not on Windows, where the GPU `name`
   is the adapter LUID).
@@ -553,11 +562,12 @@ and the first line of `GET /v1/events` are payloads with `event: "status"`
   headers (e.g. a bearer token), values may be `env:` / `file:` references.
 - Retries a failing delivery with exponential backoff (1 s → 5 min, jitter)
   until it succeeds; in order per endpoint. Events arriving meanwhile wait
-  in an in-memory buffer of 1024 per endpoint; when it is full, new events
-  are dropped for that endpoint and `seq` shows the gap. Nothing survives a
-  daemon restart.
-- **Planned**: a persistent on-disk queue (bounded, heartbeats dropped
-  first), mTLS client certificates.
+  in a queue of 1024 per endpoint; when it is full the oldest heartbeat is
+  dropped first (the next carries the same state), state changes and
+  workload/override events are kept; `seq` shows any gap. The queue is in
+  memory.
+- **Planned**: an on-disk queue that survives restarts, mTLS client
+  certificates.
 
 ### 6.4 MQTT
 
@@ -594,9 +604,9 @@ Both are for the person at the machine; neither changes what is reported.
   back" when someone returns (`unused` → `active`) to a machine with work
   running, and override changes. Backends: macOS `osascript`, Linux
   `org.freedesktop.Notifications`, Windows WinRT toast via PowerShell.
-  Formatting is shared (`notify.Message`). They are meant for the per-user
-  daemon: the system daemon runs outside any desktop session and does not
-  route them through agents.
+  Formatting is shared (`notify.Message`). The per-user daemon shows them
+  itself; the system daemon has no desktop and sends them to every
+  connected session agent, which shows them in its session.
 - **Tray** (`used tray`) is a separate process and an ordinary API client:
   it follows `/v1/events` and posts `/v1/override`. A dot shows the state
   (green active, amber present, grey unused, ring = workloads running); the
@@ -690,8 +700,10 @@ warnings).
 ### 6.8 History
 
 For "wake the machine, run a job, power it off unless someone used it in
-between". The daemon keeps its state transitions in memory (bounded at 4096,
-oldest dropped; since daemon start) and answers for a window:
+between". The daemon keeps its state transitions (bounded at 4096, oldest
+dropped) on disk — `history.jsonl` in the system dir, or the user's config
+dir for a per-user daemon — so they survive restarts, and answers for a
+window:
 
 ```json
 GET /v1/history?since=2h          (or an RFC 3339 time; empty = since daemon start)
@@ -707,11 +719,15 @@ GET /v1/history?since=2h          (or an RFC 3339 time; empty = since daemon sta
 }
 ```
 
-- `complete: false` means the window starts before the daemon did: use
-  before that is unknown. `used` then covers only the known part. A window
-  that starts in the future (clocks disagree) is also not complete.
-- The history is lost when the daemon restarts (including `used update`),
-  so a window spanning a restart reads as not complete.
+- `complete: false` means part of the window is unknown: before the first
+  recorded transition, or while the daemon wasn't running. `used` then
+  covers only the known part. A window that starts in the future (clocks
+  disagree) is also not complete.
+- Restarts: the daemon notes once a minute that it's alive. On start, an
+  absence of up to 2 minutes (`used update`) is bridged; a longer one (a
+  crash, a stopped service) is recorded as state `unknown` (reason
+  `daemon_stopped`) until the daemon is back. A machine that was off
+  between two wakes doesn't affect a window starting after the wake.
 - Sleep is recorded as `unused` (reason `suspended`, §3.3). If the wall
   clock steps back, a transition is moved up to the previous one's time, so
   the log stays ordered.
@@ -790,9 +806,10 @@ events  = []                           # empty = all that have a message
 
 Checks: `0 < idle_after <= unused_after <= present_max`, `heartbeat >= 1s`,
 `logon_is_input` one of the three values. Unknown keys are rejected so typos
-don't silently fall back to defaults. `used config` prints the user config
-path, the socket, the system config, socket and token paths, and the
-effective (user) config.
+don't silently fall back to defaults. `used config` prints the config that
+runs: with a system install the system config (or, for users who can't
+read it, that it's admin-only) and the socket and token paths; otherwise the
+user config.
 
 ---
 
@@ -868,10 +885,13 @@ from boot):
 - The system dir is created (§8) and seeded with the installing user's
   `config.toml` and `machine-id` if it has none (under `sudo`, the
   `$SUDO_USER`'s).
-- The per-user daemon is told to stop. On Windows the installing user's Run
-  key is removed. On Linux and macOS the per-user autostart stays and the
-  install prints a note: remove it with `used uninstall` (without sudo).
-  A per-user daemon refuses to start while the system daemon runs.
+- The installing user's per-user install is removed: the Run key on
+  Windows; under `sudo` the `$SUDO_USER`'s systemd user unit (disabled via
+  `systemctl --user -M user@`, systemd 248+) or LaunchAgent. If that fails
+  the install says so. Either way a per-user daemon gives way: it exits
+  with status 0 when the system daemon runs (at start, and checked every
+  30 s), and its autostart restarts it only after a failure, so it doesn't
+  loop.
 - `sudo` usually doesn't search `~/.local/bin`, so give the full path:
   `sudo "$(command -v used)" install --system`. The "needs root" error
   prints that command.
@@ -884,7 +904,8 @@ from boot):
   system install (needs root/admin), then restarts the service; agents
   follow via the version check (§3.1). For a per-user install it re-runs
   `used install`. `--version vX` pins or rolls back; `--check` only reports.
-  The in-memory history and leases do not survive the restart.
+  The history survives the restart; leases don't (`used exec` registers
+  again only when started again).
 - **Upgrading from v0.3.0**: `used update` is enough on Windows and macOS.
   On Linux run `sudo /usr/local/bin/used install --system` once after
   updating: v0.3.0 started agents from a global systemd user unit, which
@@ -956,9 +977,6 @@ docs/                     plan-daemon-agent-split.md (history of the split)
   `path`/`name` rules.
 - **Remote-desktop detection on macOS** is missing.
 - **Per-PID GPU on macOS** isn't available.
-- **History** is in memory: a daemon restart (e.g. `used update`) makes
-  windows spanning it unknown. Open: persist the last transitions in the
-  system dir?
 - **Open**: should `present_max` reset on *any* attributable evidence change
   (e.g. new song starts), or only on input? Current choice: only on input.
 - **Open**: machine-level state when one session is `active` and another is
@@ -1033,8 +1051,8 @@ Deviations from the original design:
   one number per bucket plus a `gpus[]` list, not per-GPU buckets.
 - The access model has no `used` group: root/admin, the token, the session
   rule, or `allow_user_leases` (§6.6).
-- Webhooks share one heartbeat interval; the queue is in memory and drops
-  new events when full. MQTT drops events while disconnected (retained
+- Webhooks share one heartbeat interval; their queue is in memory (heartbeats
+  dropped first when full). MQTT drops events while disconnected (retained
   topics recover).
 - Config is not hot-reloaded: restart the daemon to apply changes.
 - macOS tracks the console session only.

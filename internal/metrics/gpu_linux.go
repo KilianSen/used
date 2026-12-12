@@ -125,6 +125,7 @@ func (n *nvml) read() ([]GPU, map[int]float64) {
 		if n.temp(h, 0, &t) == nvmlSuccess {
 			g.TempC = float64(t)
 		}
+		g.perPID = true
 		gpus = append(gpus, g)
 		n.processes(h, perPID)
 	}
