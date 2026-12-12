@@ -1,12 +1,11 @@
 package daemon
 
 import (
-	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"time"
 
+	"github.com/KilianSen/used/internal/history"
 	"github.com/KilianSen/used/internal/workload"
 )
 
@@ -45,15 +44,39 @@ func (d *Daemon) routes() http.Handler {
 		reply(w, http.StatusOK, Explain{Snapshot: snap, Leases: d.reg.Leases(), Rules: d.cfg.Ignore, Config: d.cfg.Presence})
 	})
 	mux.HandleFunc("GET /v1/events", d.stream)
+	mux.HandleFunc("POST /v1/agent", d.agentStream)
+	mux.HandleFunc("GET /v1/history", func(w http.ResponseWriter, r *http.Request) {
+		now := time.Now().UTC()
+		since, err := history.ParseSince(r.URL.Query().Get("since"), now)
+		if err != nil {
+			fail(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		reply(w, http.StatusOK, d.hist.Query(since, now))
+	})
 	mux.HandleFunc("POST /v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if d.cfg.System {
+			// Every local user can reach the system socket; stopping the
+			// service is for the service manager.
+			fail(w, http.StatusForbidden, "this is the system daemon: stop it with the service manager (or `used uninstall --system`)")
+			return
+		}
 		d.log.Info("shutdown requested")
 		w.WriteHeader(http.StatusNoContent)
 		go d.stop()
 	})
 	mux.HandleFunc("POST /v1/workloads", d.addLease)
 	mux.HandleFunc("DELETE /v1/workloads/{id}", func(w http.ResponseWriter, r *http.Request) {
-		l, ok := d.reg.Remove(r.PathValue("id"))
+		l, ok := d.reg.Get(r.PathValue("id"))
 		if !ok {
+			fail(w, http.StatusNotFound, "no such workload")
+			return
+		}
+		if err := d.mayLease(r, l.PID); err != nil {
+			fail(w, http.StatusForbidden, err.Error())
+			return
+		}
+		if l, ok = d.reg.Remove(l.ID); !ok {
 			fail(w, http.StatusNotFound, "no such workload")
 			return
 		}
@@ -61,6 +84,10 @@ func (d *Daemon) routes() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /v1/override", func(w http.ResponseWriter, r *http.Request) {
+		if err := d.mayOverride(r); err != nil {
+			fail(w, http.StatusForbidden, err.Error())
+			return
+		}
 		var req OverrideRequest
 		dur, ok := decode(w, r, &req, func() string { return req.For })
 		if !ok {
@@ -85,6 +112,10 @@ func (d *Daemon) addLease(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.PID == 0 {
 		req.PID = peerPID(r.Context())
+	}
+	if err := d.mayLease(r, req.PID); err != nil {
+		fail(w, http.StatusForbidden, err.Error())
+		return
 	}
 	l, err := d.reg.Add(req.Tag, req.PID, ttl, req.Meta)
 	if err != nil {
@@ -150,15 +181,4 @@ func reply(w http.ResponseWriter, code int, v any) {
 
 func fail(w http.ResponseWriter, code int, msg string) {
 	reply(w, code, map[string]string{"error": msg})
-}
-
-type peerKey struct{}
-
-func withPeer(ctx context.Context, c net.Conn) context.Context {
-	return context.WithValue(ctx, peerKey{}, connPID(c))
-}
-
-func peerPID(ctx context.Context) int {
-	pid, _ := ctx.Value(peerKey{}).(int)
-	return pid
 }

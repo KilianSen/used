@@ -10,3 +10,5 @@ import (
 func newProbe(Options) (Probe, error) {
 	return nil, fmt.Errorf("presence detection is not supported on %s", runtime.GOOS)
 }
+
+func newSystemProbe(o Options) (Probe, error) { return newProbe(o) }

@@ -190,6 +190,24 @@ Headless machines (no agent ever connects): presence derives from logind
 sessions / SSH / console TTY input; reported with low confidence and
 `agent: "none"`.
 
+Without an agent (today: always), the system daemon reads what a root /
+LocalSystem process can see on its own:
+
+| OS      | Input                                             | Session                              |
+|---------|---------------------------------------------------|--------------------------------------|
+| Linux   | raw evdev, all devices (login screen included)    | logind seat0 active session; greeter = none |
+| macOS   | IOHIDSystem `HIDIdleTime` (login window included) | console user (`loginwindow` = none); no lock state |
+| Windows | none: only logons and unlocks (`input_source: "session"`) | WTS console session, lock flag, RDP |
+
+- Nobody logged in → `unused`, reason `no_session`, unless there was recent
+  input at the login screen (someone typing there is someone there).
+- It starts at boot, so only input after daemon start counts: an idle
+  counter that begins at boot must not read as a person.
+- Windows: an unlock always counts as input. A logon counts per
+  `presence.logon_is_input`: `auto` (default) skips an automatic logon
+  (`AutoAdminLogon = 1`) within 5 min of boot — the usual case on machines
+  woken by WoL — and counts every other; `always`; `never`.
+
 IPC: Unix domain socket (`/run/used/used.sock`, macOS
 `/var/run/used/used.sock`) or Windows named pipe (`\\.\pipe\used`). Peer
 identity via `SO_PEERCRED` / `LOCAL_PEERPID` + `getpeereid` /
@@ -349,6 +367,7 @@ macOS GPU attribution is `approximate`.
     "state": "present",
     "previous": "active",
     "since": "2026-10-27T18:39:12Z",
+    "last_used": "2026-10-27T18:39:12Z",
     "idle_seconds": 312,
     "input_source": "hid",
     "confidence": 0.85,
@@ -362,6 +381,9 @@ macOS GPU attribution is `approximate`.
 ```
 
 - `machine.id`: stable random ID generated at install (not hardware serials).
+- `presence.last_used`: last time the state was `active` or `present` (a
+  `hold` counts); `null` if not since the daemon started. Lets a receiver
+  answer "used since T?" from any single payload.
 - `user_hash`: salted hash of the username; plain usernames are opt-in.
 - App names in `reasons` (e.g. `fullscreen_3d:steam.exe`) are **opt-in**
   (`report.app_names = true`).
@@ -427,15 +449,30 @@ Both are for the person at the machine; neither changes what is reported.
 GET  /v1/status              current state + metrics
 GET  /v1/events              NDJSON stream of events
 GET  /v1/explain             signals, rule matches, timers — why we're in this state
+GET  /v1/history?since=T     transitions since T + "was it used?" summary (§6.8)
 POST /v1/workloads …         see §4.2
 POST /v1/override            { "mode": "hold" | "release", "for": "2h" }
+POST /v1/agent               session agent stream (NDJSON readings; system daemon only)
 GET  /metrics                Prometheus exposition (optional, can bind TCP)
 ```
 
-Access: socket mode `0660`, group `used`; on Windows, pipe ACL for
-Administrators + the interactive user. Workload registration additionally
-requires a token (`/etc/used/token`, admin-readable) so ordinary user
-processes cannot register leases — unless `workloads.allow_user_leases`.
+Access (system daemon; the per-user socket is `0600` and checks nothing).
+Every local user can connect (socket `0666`; pipe: SYSTEM + Administrators
+full, authenticated users read/write). The caller's PID, UID and admin
+status come from the OS per connection (`SO_PEERCRED`, `LOCAL_PEERCRED`,
+`GetNamedPipeClientProcessId` + process token), never from the request.
+
+| Endpoint                 | Allowed for |
+|--------------------------|-------------|
+| `GET` anything           | everyone |
+| `POST /v1/override`      | root/admin, token, or a process in a login session (on unix as that session's user) |
+| `POST/DELETE /v1/workloads` | root/admin, token; with `workloads.allow_user_leases` anyone, for their own PID only |
+| `POST /v1/agent`         | a process in a login session, for that session only (unix: as its user) |
+| `POST /v1/shutdown`      | nobody: use the service manager |
+
+The token (`<system dir>/token`, created at first start, readable by
+root/SYSTEM/Administrators only) is for schedulers running as service
+accounts: the CLI sends it as `Authorization: Bearer …` when it can read it.
 
 ### 6.7 CLI
 
@@ -443,13 +480,43 @@ processes cannot register leases — unless `workloads.allow_user_leases`.
 used status [--json]        one-shot state
 used watch  [--json]        live stream
 used explain                human-readable decision trace
+used history [--since D|T] [--json] [--exit-code]
+                            was it used since T? exit 0 no, 3 yes, 4 unknown
 used exec --tag T -- cmd    run as ignored workload
 used hold [--for D] / used release [--for D]
 used install / uninstall    register daemon + session agent
+used install --system       boot-time service (admin): binary → protected path
 used update [--check]       self-update from GitHub releases (checksum-verified)
 used config check           validate config, list rule warnings
 used version
 ```
+
+### 6.8 History
+
+For "wake the machine, run a job, power it off unless someone used it in
+between". The daemon keeps its state transitions (in memory, bounded,
+since daemon start) and answers for a window:
+
+```json
+GET /v1/history?since=2h          (or an RFC 3339 time; empty = since daemon start)
+{
+  "since": "…", "until": "…",
+  "covered_from": "…",            // earliest time the log knows the state
+  "complete": true,               // covered_from <= since
+  "used": false,                  // active or present at any point (hold counts)
+  "used_seconds": 0,
+  "first_used_at": null, "last_used_at": null,
+  "state_at_since": "unused",
+  "transitions": [{ "at": "…", "from": "unused", "to": "active", "reasons": ["input"] }]
+}
+```
+
+- `complete: false` means the window starts before the daemon did: use
+  before that is unknown. `used` then covers only the known part.
+- `used history --exit-code` is meant for shutdown scripts: anything but 0
+  (used, unknown, daemon not running) means "don't power off".
+- Pushed consumers don't need this: `presence.last_used` in every payload
+  carries the same answer.
 
 ---
 
@@ -470,6 +537,7 @@ evidence_hold      = "30s"
 lock_is_unused     = true
 count_remote_input = false
 linux_raw_input    = false         # read /dev/input (needs `input` group)
+logon_is_input     = "auto"        # system daemon on Windows: auto | always | never (§3)
 unattributed       = 0.0           # weight multiplier for evidence without a PID; 0 ignores it
 signals = { fullscreen = 1.0, camera_mic = 1.0, audio = 0.7, assertion = 0.6 }  # 0 disables
 
@@ -482,6 +550,7 @@ tag  = "farm"
 
 [workloads]
 max_ttl = "24h"
+allow_user_leases = false          # system daemon: let any user register their own process
 
 [report]
 heartbeat = "60s"
@@ -634,20 +703,36 @@ Done (first cut):
   stream, signed webhooks with backoff, MQTT (retained state/status,
   last will, Home Assistant discovery), `daemon.started` event, desktop
   notifications, `used tray`.
-- CLI: `status`, `watch`, `explain`, `daemon`, `exec`, `hold`, `release`,
+- System daemon (phase A of the split, docs/plan-daemon-agent-split.md):
+  `used daemon --system` / `used install --system` as a systemd system
+  unit, LaunchDaemon or Windows service (LocalSystem, restart on failure).
+  System config/machine ID in `/etc/used`, `/Library/Application
+  Support/used`, `%ProgramData%\used` (seeded from the installing user's);
+  binary copied to `/usr/local/bin` or `%ProgramFiles%\used`. Socket
+  `/run/used/used.sock`, `/var/run/used/used.sock`, Windows named pipe
+  `\\.\pipe\used` (go-winio). Agent-less probes per §3; the CLI tries the
+  system daemon first, then the per-user one.
+- `history`: in-memory transition log, `GET /v1/history`, `used history`,
+  `presence.last_used` in every payload.
+- CLI: `status`, `watch`, `history`, `explain`, `daemon`, `exec`, `hold`, `release`,
   `auto`, `install`, `uninstall`, `config`.
 
 Deviations from the sections above, for now:
 
-- Single process (`used daemon`) running as the user; no daemon/agent split
-  (§3) yet. Cross-user workload metrics depend on what the OS lets an
+- Session agents (phase B): `used agent` per login session streams its
+  readings to the system daemon (`POST /v1/agent`); one presence machine
+  per session, machine state = the highest. Started by the Windows service
+  (`CreateProcessAsUser`, restarted after 30 s if missing), a global
+  systemd user unit, or a LaunchAgent. `agent.lost` when one stops while
+  its session lives on. macOS tracks the console session only.
+- Without an agent a session falls back to the agent-less probe (§3).
+- Per-user mode: single process (`used daemon`) running as the user. Cross-user workload metrics depend on what the OS lets an
   unprivileged process see: fine on Linux (/proc, cgroups) and Windows,
   limited on macOS for root-owned workloads.
 - Windows autostart briefly flashes a console window before `--background`
   hides it; a GUI-subsystem launcher would remove that.
 - Webhook queue is in memory (subscriber buffer), not persisted. MQTT
   drops events while disconnected (retained topics recover).
-- No API token; the socket is `0600`.
 - Overrides are reported as `{"mode": …, "until": …}` rather than a string.
 
 Verified on macOS only (probes, audio, GPU, daemon, webhooks, MQTT incl.

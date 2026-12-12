@@ -66,7 +66,7 @@ func (p *linuxProbe) Read() (Reading, error) {
 			r.Idle = time.Since(time.UnixMicro(int64(s.idleSince)))
 		}
 	}
-	r.Evidence = append(p.inhibitors(), p.audio.evidence()...)
+	r.Evidence = append(logindInhibitors(p.system), p.audio.evidence()...)
 	return r, nil
 }
 
@@ -111,13 +111,23 @@ func (p *linuxProbe) session() session {
 	if path == "" || path == "/" {
 		return s
 	}
-	var props map[string]dbus.Variant
-	if p.system.Object("org.freedesktop.login1", path).
-		Call("org.freedesktop.DBus.Properties.GetAll", 0, "org.freedesktop.login1.Session").Store(&props) != nil {
+	props, ok := sessionProps(p.system, path)
+	if !ok {
 		return s
 	}
+	return sessionFrom(props)
+}
+
+func sessionProps(bus *dbus.Conn, path dbus.ObjectPath) (map[string]dbus.Variant, bool) {
+	var props map[string]dbus.Variant
+	err := bus.Object("org.freedesktop.login1", path).
+		Call("org.freedesktop.DBus.Properties.GetAll", 0, "org.freedesktop.login1.Session").Store(&props)
+	return props, err == nil
+}
+
+func sessionFrom(props map[string]dbus.Variant) session {
 	get := func(k string) any { return props[k].Value() }
-	s.found = true
+	s := session{found: true}
 	s.active, _ = get("Active").(bool)
 	s.locked, _ = get("LockedHint").(bool)
 	s.remote, _ = get("Remote").(bool)
@@ -150,15 +160,15 @@ func (p *linuxProbe) x11Idle(out *time.Duration) bool {
 }
 
 // inhibitors: logind "idle" block inhibitors (video players, calls, …).
-func (p *linuxProbe) inhibitors() []Evidence {
-	if p.system == nil {
+func logindInhibitors(bus *dbus.Conn) []Evidence {
+	if bus == nil {
 		return nil
 	}
 	var list []struct {
 		What, Who, Why, Mode string
 		UID, PID             uint32
 	}
-	if p.system.Object("org.freedesktop.login1", "/org/freedesktop/login1").
+	if bus.Object("org.freedesktop.login1", "/org/freedesktop/login1").
 		Call("org.freedesktop.login1.Manager.ListInhibitors", 0).Store(&list) != nil {
 		return nil
 	}

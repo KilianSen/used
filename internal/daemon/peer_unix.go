@@ -4,19 +4,20 @@ package daemon
 
 import "net"
 
-// connPID returns the PID of the process on the other end of a unix socket,
-// as seen from our PID namespace (so a caller inside a container resolves to
-// its host PID).
-func connPID(c net.Conn) int {
+// peerOf asks the kernel who is on the other end of a unix socket. The PID
+// is as seen from our PID namespace, so a caller inside a container
+// resolves to its host PID.
+func peerOf(c net.Conn) Peer {
+	p := Peer{UID: -1}
 	uc, ok := c.(*net.UnixConn)
 	if !ok {
-		return 0
+		return p
 	}
 	raw, err := uc.SyscallConn()
 	if err != nil {
-		return 0
+		return p
 	}
-	pid := 0
-	_ = raw.Control(func(fd uintptr) { pid = peerFD(int(fd)) })
-	return pid
+	_ = raw.Control(func(fd uintptr) { p.PID, p.UID = peerFD(int(fd)) })
+	p.Admin = p.UID == 0
+	return p
 }

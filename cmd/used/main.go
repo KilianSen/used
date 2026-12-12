@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"log/slog"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/KilianSen/used/internal/config"
 	"github.com/KilianSen/used/internal/daemon"
+	"github.com/KilianSen/used/internal/history"
 	"github.com/KilianSen/used/internal/install"
 )
 
@@ -30,21 +32,23 @@ type command struct {
 var commands = map[string]command{
 	"status":    {"[--json]                 current state (asks the daemon, else reads once)", cmdStatus},
 	"watch":     {"[--json]                 follow state changes", cmdWatch},
+	"history":   {"[--since D] [--json]     was it used since D? (default: daemon start)", cmdHistory},
 	"explain":   {"                         why the machine is in its current state", cmdExplain},
-	"daemon":    {"                         run in the foreground: probe, API, webhooks", cmdDaemon},
+	"daemon":    {"[--system]               run in the foreground: probe, API, webhooks", cmdDaemon},
+	"agent":     {"                         report this login session to the system daemon (started for you)", cmdAgent},
 	"exec":      {"--tag T [--ttl D] -- cmd run cmd as a workload `used` ignores", cmdExec},
 	"hold":      {"[--for D]                force `present` (I'm here, don't schedule)", override("hold")},
 	"release":   {"[--for D] [--sticky]     force `unused` (I'm off, go ahead)", override("release")},
 	"auto":      {"                         clear hold/release", override("none")},
 	"tray":      {"[--background]           menu-bar / tray icon with hold and release", cmdTray},
-	"install":   {"                         start the daemon at login (per user, no admin)", cmdInstall},
+	"install":   {"[--system]               start the daemon at login (per user), or --system: at boot (admin)", cmdInstall},
 	"update":    {"[--check] [--version vX] update to the latest release, restart the daemon", cmdUpdate},
-	"uninstall": {"                         stop the daemon and remove autostart", cmdUninstall},
+	"uninstall": {"[--system]               stop the daemon and remove autostart (or the system service)", cmdUninstall},
 	"config":    {"                         show config path and effective config", cmdConfig},
 	"version":   {"                         print version", func(config.Config, []string) error { fmt.Println("used", version); return nil }},
 }
 
-var order = []string{"status", "watch", "explain", "exec", "hold", "release", "auto", "daemon", "tray", "install", "update", "uninstall", "config", "version"}
+var order = []string{"status", "watch", "history", "explain", "exec", "hold", "release", "auto", "daemon", "agent", "tray", "install", "update", "uninstall", "config", "version"}
 
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "-h" || os.Args[1] == "--help" || os.Args[1] == "help" {
@@ -140,6 +144,29 @@ func cmdWatch(cfg config.Config, args []string) error {
 	}
 }
 
+func cmdHistory(cfg config.Config, args []string) error {
+	fs := flags("history")
+	since := fs.String("since", "", "window start: a duration (2h) or RFC 3339 time; default: since the daemon started")
+	asJSON := fs.Bool("json", false, "print JSON")
+	code := fs.Bool("exit-code", false, "exit 0 if nobody used the machine, 3 if someone did, 4 if the history doesn't cover the window")
+	_ = fs.Parse(args)
+
+	var rep history.Report
+	if err := dial(cfg).get("/v1/history?since="+url.QueryEscape(*since), &rep); err != nil {
+		return err
+	}
+	_ = show(*asJSON, rep, func() { printHistory(rep) })
+	switch {
+	case !*code:
+		return nil
+	case rep.Used:
+		return exitCode(3)
+	case !rep.Complete:
+		return exitCode(4)
+	}
+	return nil
+}
+
 func cmdExplain(cfg config.Config, args []string) error {
 	fs := flags("explain")
 	asJSON := fs.Bool("json", false, "print JSON")
@@ -160,9 +187,19 @@ func cmdDaemon(cfg config.Config, args []string) error {
 	fs := flags("daemon")
 	logPath := fs.String("log", "", "append logs to this file instead of stderr")
 	bg := fs.Bool("background", false, "detach from the console (Windows autostart)")
+	system := fs.Bool("system", false, "run as the system daemon (root / LocalSystem, from boot): system config, shared socket")
 	_ = fs.Parse(args)
+	service := isService()
 	if *bg {
 		background()
+	}
+	if *system || service {
+		var err error
+		if cfg, err = config.LoadSystem(); err != nil {
+			return err
+		}
+	} else if dial(cfg).get("/v1/status", &daemon.Event{}) == nil {
+		return errors.New("a used daemon is already running (system service or per-user); see `used status`")
 	}
 	out := os.Stderr
 	if *logPath != "" {
@@ -178,6 +215,9 @@ func cmdDaemon(cfg config.Config, args []string) error {
 	d, err := daemon.New(cfg, log)
 	if err != nil {
 		return err
+	}
+	if service {
+		return runService(d.Run)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -204,11 +244,40 @@ func override(mode string) func(config.Config, []string) error {
 	}
 }
 
-func cmdInstall(cfg config.Config, _ []string) error { return reinstall(cfg) }
+func cmdInstall(cfg config.Config, args []string) error {
+	fs := flags("install")
+	system := fs.Bool("system", false, "install the system service: runs from boot, before anyone logs in (needs admin/root)")
+	_ = fs.Parse(args)
+	if *system {
+		return installSystem(cfg)
+	}
+	if install.SystemInstalled() {
+		return errors.New("the system service is installed (`used install --system`); a per-user daemon isn't needed")
+	}
+	return reinstall(cfg)
+}
+
+func installSystem(cfg config.Config) error {
+	summary, err := install.InstallSystem()
+	if err != nil {
+		return err
+	}
+	_ = userClient(cfg).post("/v1/shutdown", nil, nil) // a per-user daemon is now redundant
+	fmt.Println(badge("active") + " installed system service\n  " + summary)
+	return waitForDaemon(cfg)
+}
+
+// userClient talks to this user's own daemon only, never the system one.
+func userClient(cfg config.Config) *client {
+	if cfg.Socket == "" {
+		cfg.Socket = cfg.SocketPath()
+	}
+	return dial(cfg)
+}
 
 // reinstall registers autostart and (re)starts the daemon from this binary.
 func reinstall(cfg config.Config) error {
-	_ = dial(cfg).post("/v1/shutdown", nil, nil) // replace a running daemon (e.g. after upgrade)
+	_ = userClient(cfg).post("/v1/shutdown", nil, nil) // replace a running daemon (e.g. after upgrade)
 	summary, err := install.Install()
 	if err != nil {
 		return err
@@ -217,12 +286,23 @@ func reinstall(cfg config.Config) error {
 	return waitForDaemon(cfg)
 }
 
-func cmdUninstall(cfg config.Config, _ []string) error {
+func cmdUninstall(cfg config.Config, args []string) error {
+	fs := flags("uninstall")
+	system := fs.Bool("system", false, "remove the system service (needs admin/root)")
+	_ = fs.Parse(args)
+	if *system {
+		summary, err := install.UninstallSystem()
+		if err != nil {
+			return err
+		}
+		fmt.Println(summary)
+		return nil
+	}
 	summary, err := install.Uninstall()
 	if err != nil {
 		return err
 	}
-	_ = dial(cfg).post("/v1/shutdown", nil, nil)
+	_ = userClient(cfg).post("/v1/shutdown", nil, nil)
 	fmt.Println(summary)
 	return nil
 }
@@ -245,6 +325,7 @@ func waitForDaemon(cfg config.Config) error {
 func cmdConfig(cfg config.Config, _ []string) error {
 	fmt.Println("#", config.Path())
 	fmt.Println("# socket:", cfg.SocketPath())
+	fmt.Println("# system daemon:", config.SystemPath(), "·", config.SystemSocket(), "· token", config.TokenPath())
 	fmt.Println()
 	return toml.NewEncoder(os.Stdout).Encode(cfg)
 }

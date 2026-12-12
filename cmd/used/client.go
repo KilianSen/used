@@ -7,25 +7,49 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"os"
+	"strings"
 
 	"github.com/KilianSen/used/internal/config"
+	"github.com/KilianSen/used/internal/ipc"
 )
 
 var errNoDaemon = errors.New("daemon not running (start it with `used daemon`)")
 
-// client talks to the daemon's local API over its unix socket.
-type client struct{ http *http.Client }
+// client talks to the daemon's local API: the system daemon if one runs,
+// else the user's own.
+type client struct {
+	http  *http.Client
+	token string // the system daemon's API token, if this user can read it
+}
 
 func dial(cfg config.Config) *client {
-	sock := cfg.SocketPath()
-	return &client{http: &http.Client{Transport: &http.Transport{
+	paths := endpoints(cfg)
+	tok, _ := os.ReadFile(config.TokenPath()) // readable by root/admins only
+	return &client{token: strings.TrimSpace(string(tok)), http: &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
+			var err error
+			for _, p := range paths {
+				var c net.Conn
+				if c, err = ipc.Dial(ctx, p); err == nil {
+					return c, nil
+				}
+			}
+			return nil, err
 		},
 	}}}
+}
+
+// endpoints: an explicitly configured socket only; otherwise the system
+// daemon's, then the per-user one.
+func endpoints(cfg config.Config) []string {
+	if cfg.Socket != "" || cfg.System || os.Getenv("USED_SOCKET") != "" {
+		return []string{cfg.SocketPath()}
+	}
+	return []string{config.SystemSocket(), cfg.SocketPath()}
 }
 
 func (c *client) get(path string, out any) error        { return c.do("GET", path, nil, out) }
@@ -51,9 +75,17 @@ func (c *client) send(method, path string, body any) (*http.Response, error) {
 			return nil, err
 		}
 	}
-	req, err := http.NewRequest(method, "http://used"+path, &buf)
+	return c.sendBody(method, path, &buf)
+}
+
+// sendBody sends body as is; an io.Pipe streams it.
+func (c *client) sendBody(method, path string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(method, "http://used"+path, body)
 	if err != nil {
 		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {

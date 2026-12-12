@@ -17,6 +17,26 @@ curl -fsSL https://raw.githubusercontent.com/KilianSen/used/master/install.sh | 
 irm https://raw.githubusercontent.com/KilianSen/used/master/install.ps1 | iex          # Windows
 ```
 
+To run from boot, before anyone logs in (e.g. machines woken by Wake-on-LAN),
+install the system service instead (admin/root; replaces the per-user one):
+
+```sh
+sudo "$(command -v used)" install --system   # macOS / Linux (sudo may not search ~/.local/bin)
+used install --system                        # Windows, from an elevated prompt
+```
+
+The service starts a small `used agent` in every login session, which sees
+input, lock, fullscreen and audio there. Reading the state is open to every
+local user; registering workloads needs admin/root or the token in the
+system dir (`used config` prints it), unless you set
+`[workloads] allow_user_leases = true`. A scheduler that wakes the machine,
+runs a job with `used exec` and powers it off unless someone came by:
+
+```sh
+used exec --tag nightly -- ./job.sh
+used history --since "$WOKE_AT" --exit-code && shutdown -h now   # 0 = nobody used it
+```
+
 Update: `used update` (or `used update --check`). It fetches the latest
 release, verifies its checksum, swaps the binary and restarts the daemon if
 `used install` set it up. `--version v0.2.0` pins or rolls back.
@@ -29,6 +49,7 @@ go build -o used ./cmd/used && ./used install
 ./used daemon            # run: API socket + webhooks + MQTT
 ./used watch             # follow transitions
 ./used explain           # why is it in this state?
+./used history --since 2h --exit-code   # anyone here? 0 no, 3 yes, 4 unknown
 ./used exec --tag job-7 -- ./render.sh
 ./used hold --for 2h     # I'm here, don't schedule
 ./used tray              # menu-bar / tray icon with hold and release

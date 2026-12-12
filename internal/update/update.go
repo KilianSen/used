@@ -183,7 +183,7 @@ func Replace(exe string, bin []byte) error {
 	if runtime.GOOS == "windows" {
 		old := exe + ".old"
 		_ = os.Remove(old) // left by the previous update
-		if err := os.Rename(exe, old); err != nil {
+		if err := os.Rename(exe, old); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
 		if err := os.Rename(tmp.Name(), exe); err != nil {

@@ -48,6 +48,7 @@ type Status struct {
 	State       State            `json:"state"`
 	Previous    State            `json:"previous,omitempty"`
 	Since       time.Time        `json:"since"`
+	LastUsed    *time.Time       `json:"last_used"` // last time active or present (a hold counts); null = not since start
 	IdleSeconds int64            `json:"idle_seconds"`
 	InputSource string           `json:"input_source"`
 	Locked      bool             `json:"locked"`
@@ -56,7 +57,32 @@ type Status struct {
 	Reasons     []string         `json:"reasons"`
 	Override    Override         `json:"override"`
 	Evidence    []sense.Evidence `json:"evidence,omitempty"`
-	Trace       []string         `json:"trace,omitempty"` // decision steps, for `used explain`
+	Sessions    []SessionStatus  `json:"sessions,omitempty"` // per login session, from session agents
+	Trace       []string         `json:"trace,omitempty"`    // decision steps, for `used explain`
+}
+
+// SessionStatus is one login session's own state, reported by its agent.
+// The machine's state is the highest of these and the system probe's.
+type SessionStatus struct {
+	ID          string   `json:"id"`
+	UserHash    string   `json:"user_hash,omitempty"` // salted; plain usernames are never sent
+	State       State    `json:"state"`
+	IdleSeconds int64    `json:"idle_seconds"`
+	Locked      bool     `json:"locked"`
+	Remote      bool     `json:"remote"`
+	Confidence  float64  `json:"confidence"`
+	Reasons     []string `json:"reasons"`
+}
+
+// Rank orders states: unused < present < active.
+func Rank(s State) int {
+	switch s {
+	case Active:
+		return 2
+	case Present:
+		return 1
+	}
+	return 0
 }
 
 // How much we trust each input source.
@@ -66,6 +92,7 @@ var sourceTrust = map[string]float64{
 	sense.SourceX11:        0.8,
 	sense.SourceOS:         0.8,
 	sense.SourceLogind:     0.5,
+	sense.SourceSession:    0.5,
 	sense.SourceNone:       0.3,
 }
 
@@ -80,6 +107,11 @@ type Machine struct {
 }
 
 func New(cfg Config) *Machine { return &Machine{cfg: cfg, ov: Override{Mode: "none"}} }
+
+// LatchAfter makes only input after t count, as if the machine had been
+// unused until then. The system daemon calls it at start: it runs from boot,
+// and an idle counter that starts at boot must not read as someone typing.
+func (m *Machine) LatchAfter(t time.Time) { m.unusedAt = t }
 
 // SetOverride sets hold/release ("none" clears). A zero `for` lasts until cleared.
 func (m *Machine) SetOverride(mode string, now time.Time, d time.Duration, sticky bool) error {
@@ -97,6 +129,9 @@ func (m *Machine) SetOverride(mode string, now time.Time, d time.Duration, stick
 }
 
 func (m *Machine) Status() Status { return m.st }
+
+// OverrideMode is the override in force now ("none" if none).
+func (m *Machine) OverrideMode() string { return m.ov.Mode }
 
 // Update feeds one reading and returns the new status. changed reports a
 // state transition.
@@ -130,6 +165,8 @@ func (m *Machine) Update(r sense.Reading) (s Status, changed bool) {
 		state, reasons, conf = Present, []string{"override:hold"}, 1
 	case m.ov.Mode == "release":
 		state, reasons, conf = Unused, []string{"override:release"}, 1
+	case r.NoSession && !(usable && latched && r.Idle < m.cfg.UnusedAfter): // typing at the login screen still counts
+		state, reasons, conf = Unused, []string{"no_session"}, 1
 	case r.Locked && m.cfg.LockIsUnused:
 		state, reasons, conf = Unused, []string{"locked"}, 1
 	case !usable && r.Remote:
@@ -159,6 +196,10 @@ func (m *Machine) Update(r sense.Reading) (s Status, changed bool) {
 		}
 	}
 	m.st.State = state
+	if state != Unused {
+		t := r.At
+		m.st.LastUsed = &t
+	}
 	m.st.IdleSeconds = int64(r.Idle / time.Second)
 	m.st.InputSource = r.Source
 	m.st.Locked, m.st.Remote = r.Locked, r.Remote

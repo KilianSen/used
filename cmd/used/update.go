@@ -39,9 +39,13 @@ func cmdUpdate(cfg config.Config, args []string) error {
 		return nil
 	}
 
+	system := install.SystemInstalled()
 	exe, err := install.Executable()
 	if err != nil {
 		return err
+	}
+	if system {
+		exe = install.SystemBinary() // the service's copy, not whichever binary ran this
 	}
 	fmt.Printf("downloading %s …\n", tag)
 	bin, err := update.Download(repo, tag)
@@ -54,6 +58,12 @@ func cmdUpdate(cfg config.Config, args []string) error {
 	fmt.Printf("%s updated %s → %s (%s)\n", badge("active"), version, tag, exe)
 
 	switch {
+	case system:
+		if err := install.RestartSystem(); err != nil {
+			return fmt.Errorf("binary updated, but restarting the service failed: %w", err)
+		}
+		fmt.Println("restarted the system service")
+		return waitForDaemon(cfg)
 	case install.Installed():
 		return reinstall(cfg) // restarts the daemon from the new binary
 	case dial(cfg).get("/v1/status", &daemon.Event{}) == nil:

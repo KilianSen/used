@@ -3,11 +3,11 @@ package daemon
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"runtime"
@@ -18,6 +18,8 @@ import (
 
 	"github.com/KilianSen/used/internal/bus"
 	"github.com/KilianSen/used/internal/config"
+	"github.com/KilianSen/used/internal/history"
+	"github.com/KilianSen/used/internal/ipc"
 	"github.com/KilianSen/used/internal/metrics"
 	"github.com/KilianSen/used/internal/mqtt"
 	"github.com/KilianSen/used/internal/notify"
@@ -40,7 +42,14 @@ type Event struct {
 	Presence  presence.Status  `json:"presence"`
 	Workloads []workload.Lease `json:"workloads"`
 	Metrics   *metrics.Sample  `json:"metrics,omitempty"`
-	Lease     *workload.Lease  `json:"lease,omitempty"` // workload.started / workload.ended
+	Lease     *workload.Lease  `json:"lease,omitempty"`   // workload.started / workload.ended
+	Session   *SessionRef      `json:"session,omitempty"` // agent.lost
+}
+
+// SessionRef names a login session in an event.
+type SessionRef struct {
+	ID       string `json:"id"`
+	UserHash string `json:"user_hash,omitempty"`
 }
 
 type MachineInfo struct {
@@ -59,8 +68,13 @@ type Daemon struct {
 	reg     *workload.Registry
 	metrics *metrics.Collector
 	bus     *bus.Bus
+	hist    *history.Log
 	machine MachineInfo
 	seq     atomic.Uint64
+
+	token     string               // system daemon: API token (see access.go)
+	spawnLast map[string]time.Time // Windows: when we last started an agent per session
+	spawnOff  bool
 
 	mu   sync.RWMutex
 	last Snapshot
@@ -70,7 +84,9 @@ type Daemon struct {
 
 // Build wires an engine from config. Shared by the daemon and one-shot CLI.
 func Build(cfg config.Config) (*Engine, *workload.Registry, error) {
-	probe, err := sense.New(sense.Options{RawInput: cfg.Presence.LinuxRawInput})
+	probe, err := sense.New(sense.Options{
+		RawInput: cfg.Presence.LinuxRawInput, System: cfg.System, LogonIsInput: cfg.Presence.LogonIsInput,
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -78,7 +94,21 @@ func Build(cfg config.Config) (*Engine, *workload.Registry, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return NewEngine(probe, presence.New(cfg.PresenceConfig()), reg, cfg.Report.AppNames), reg, nil
+	m := presence.New(cfg.PresenceConfig())
+	e := NewEngine(probe, m, reg, cfg.Report.AppNames)
+	if cfg.System {
+		m.LatchAfter(time.Now()) // runs from boot: only input from now on counts
+		id := cfg.MachineID()
+		e.WithAgents(cfg.PresenceConfig(), func(user string) string { return UserHash(id, user) })
+	}
+	return e, reg, nil
+}
+
+// UserHash identifies a user in payloads without naming them: salted with
+// the machine ID, so it can't be matched across machines.
+func UserHash(machineID, user string) string {
+	sum := sha256.Sum256([]byte(machineID + "\x00" + user))
+	return hex.EncodeToString(sum[:8])
 }
 
 func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
@@ -89,15 +119,21 @@ func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
 	host, _ := os.Hostname()
 	return &Daemon{
 		cfg: cfg, log: log, engine: engine, reg: reg,
-		metrics: metrics.NewCollector(), bus: bus.New(),
-		machine: MachineInfo{ID: config.MachineID(), Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH, Labels: cfg.Report.Labels},
+		metrics: metrics.NewCollector(), bus: bus.New(), hist: history.New(history.DefaultMax),
+		machine: MachineInfo{ID: cfg.MachineID(), Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH, Labels: cfg.Report.Labels},
 	}, nil
 }
 
 func (d *Daemon) Run(ctx context.Context) error {
 	ctx, d.stop = context.WithCancel(ctx)
 	defer d.stop()
-	ln, err := listen(d.cfg.SocketPath())
+	if d.cfg.System {
+		var err error
+		if d.token, err = loadToken(); err != nil {
+			return fmt.Errorf("api token: %w", err)
+		}
+	}
+	ln, err := ipc.Listen(d.cfg.SocketPath(), d.cfg.System)
 	if err != nil {
 		return err
 	}
@@ -107,7 +143,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(sctx)
-		_ = os.Remove(d.cfg.SocketPath())
+		ipc.Cleanup(d.cfg.SocketPath())
 	}()
 
 	// Build every sink before starting any, so a config error leaks nothing.
@@ -140,19 +176,28 @@ func (d *Daemon) Run(ctx context.Context) error {
 		wg.Go(func() { s.Run(ctx, ch) })
 	}
 
-	d.log.Info("used is watching", "socket", d.cfg.SocketPath(), "sinks", len(sinks), "preset", d.cfg.Presence.Preset)
+	d.log.Info("used is watching", "socket", d.cfg.SocketPath(), "system", d.cfg.System, "sinks", len(sinks), "preset", d.cfg.Presence.Preset)
 	d.sample()
 	d.step()
 	d.publish("daemon.started", nil)
 
 	tick := time.NewTicker(time.Second)
 	beat := time.NewTicker(d.cfg.Report.Heartbeat)
+	agents := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	defer beat.Stop()
+	defer agents.Stop()
+	if d.cfg.System {
+		d.spawnAgents()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-agents.C:
+			if d.cfg.System {
+				d.spawnAgents()
+			}
 		case <-tick.C:
 			d.step()
 		case <-beat.C:
@@ -170,8 +215,12 @@ func (d *Daemon) step() {
 	for _, l := range snap.Ended {
 		d.publish("workload.ended", &l)
 	}
+	for _, s := range snap.Lost {
+		d.agentLost(s, "stopped reporting")
+	}
 	if snap.Changed {
 		s := snap.Status
+		d.hist.Record(history.Transition{At: s.Since, From: s.Previous, To: s.State, Reasons: s.Reasons})
 		d.log.Info("state changed", "from", s.Previous, "to", s.State, "reasons", strings.Join(s.Reasons, ","))
 		d.publish("state.changed", nil)
 	}
@@ -204,7 +253,12 @@ func (d *Daemon) event(kind string, lease *workload.Lease) Event {
 }
 
 func (d *Daemon) publish(kind string, lease *workload.Lease) {
+	d.publishEv(kind, lease, nil)
+}
+
+func (d *Daemon) publishEv(kind string, lease *workload.Lease, session *SessionRef) {
 	ev := d.event(kind, lease)
+	ev.Session = session
 	ev.Seq = d.seq.Add(1)
 	body, err := json.Marshal(ev)
 	if err != nil {
@@ -212,24 +266,4 @@ func (d *Daemon) publish(kind string, lease *workload.Lease) {
 		return
 	}
 	d.bus.Publish(bus.Msg{Type: kind, ID: ev.ID, Body: body})
-}
-
-// listen opens the API socket, refusing to steal it from a running daemon.
-func listen(path string) (net.Listener, error) {
-	if len(path) > 103 { // sun_path limit on macOS (Linux: 107)
-		return nil, fmt.Errorf("socket path too long (%d bytes, max 103): %s", len(path), path)
-	}
-	if c, err := net.Dial("unix", path); err == nil {
-		c.Close()
-		return nil, fmt.Errorf("another used daemon is already listening on %s", path)
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		return nil, err
-	}
-	_ = os.Chmod(path, 0o600)
-	return ln, nil
 }

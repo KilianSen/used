@@ -4,13 +4,20 @@
 package daemon
 
 import (
+	"fmt"
+	"slices"
 	"sync"
 	"time"
 
+	"github.com/KilianSen/used/internal/osession"
 	"github.com/KilianSen/used/internal/presence"
 	"github.com/KilianSen/used/internal/sense"
 	"github.com/KilianSen/used/internal/workload"
 )
+
+// agentStale: an agent sends a reading every second; this long without one
+// and its session falls back to what the system probe sees.
+const agentStale = 5 * time.Second
 
 // Filtered is evidence dropped because a workload caused it.
 type Filtered struct {
@@ -23,53 +30,213 @@ type Snapshot struct {
 	Status   presence.Status  `json:"status"`
 	Filtered []Filtered       `json:"filtered,omitempty"`
 	Ended    []workload.Lease `json:"-"`
+	Lost     []osession.Info  `json:"-"` // agents that went silent this tick
 	Changed  bool             `json:"-"`
 }
 
-// Engine is one probe → filter → state machine pipeline. The daemon ticks it
+// Engine is the probe → filter → state machine pipeline. The daemon ticks it
 // every second; `used status` without a daemon ticks it once.
+//
+// Its own probe feeds one state machine. In the system daemon, each session
+// agent feeds another; the machine is in the highest state of all of them.
 type Engine struct {
 	mu       sync.Mutex
 	probe    sense.Probe
-	machine  *presence.Machine
+	base     *presence.Machine
 	reg      *workload.Registry
 	appNames bool
+	pcfg     presence.Config
+	userHash func(string) string
+
+	agents   map[string]*agent
+	gen      uint64
+	ov       *overrideReq // replayed onto agents that connect later
+	cur      presence.Status
+	lastTick time.Time
+	clock    func() time.Time
+}
+
+type agent struct {
+	info osession.Info
+	gen  uint64
+	m    *presence.Machine
+	last sense.Reading
+	at   time.Time // when last arrived; zero = nothing yet
+}
+
+type overrideReq struct {
+	mode   string
+	at     time.Time
+	d      time.Duration
+	sticky bool
 }
 
 func NewEngine(p sense.Probe, m *presence.Machine, reg *workload.Registry, appNames bool) *Engine {
-	return &Engine{probe: p, machine: m, reg: reg, appNames: appNames}
+	return &Engine{probe: p, base: m, reg: reg, appNames: appNames, agents: map[string]*agent{}, clock: time.Now}
+}
+
+// WithAgents lets the engine accept session agents, whose machines use cfg.
+func (e *Engine) WithAgents(cfg presence.Config, userHash func(string) string) *Engine {
+	e.pcfg, e.userHash = cfg, userHash
+	return e
 }
 
 func (e *Engine) Tick() Snapshot {
 	r, err := e.probe.Read()
 	if err != nil {
-		r = sense.Reading{At: time.Now(), Source: sense.SourceNone}
+		r = sense.Reading{At: e.clock(), Source: sense.SourceNone}
 	}
 	var snap Snapshot
 	snap.Ended = e.reg.Prune(r.At, workload.Alive)
-
 	procs := workload.NewProcs()
-	kept := r.Evidence[:0]
-	for _, ev := range r.Evidence {
+	r.Evidence = e.filter(r.Evidence, procs, &snap.Filtered)
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := r.At
+	if !e.lastTick.IsZero() && now.Sub(e.lastTick) > agentStale {
+		// We were suspended (sleep): agents were too, they aren't lost.
+		for _, a := range e.agents {
+			if !a.at.IsZero() {
+				a.at = now
+			}
+		}
+	}
+	e.lastTick = now
+
+	base, _ := e.base.Update(r)
+	best := base
+	lastUsed := base.LastUsed
+	var sessions []presence.SessionStatus
+	var trace []string
+	ids := make([]string, 0, len(e.agents))
+	for id := range e.agents {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	for _, id := range ids {
+		a := e.agents[id]
+		if a.at.IsZero() {
+			continue // connected, no reading yet
+		}
+		if now.Sub(a.at) > agentStale {
+			delete(e.agents, id)
+			snap.Lost = append(snap.Lost, a.info)
+			continue
+		}
+		ar := a.last
+		ar.Idle += now.Sub(a.at) // age the reading to now
+		ar.At = now
+		ar.Evidence = e.filter(slices.Clone(ar.Evidence), procs, &snap.Filtered)
+		st, _ := a.m.Update(ar)
+		sessions = append(sessions, presence.SessionStatus{
+			ID: id, UserHash: e.hash(a.info.User), State: st.State, IdleSeconds: st.IdleSeconds,
+			Locked: st.Locked, Remote: st.Remote, Confidence: st.Confidence, Reasons: st.Reasons,
+		})
+		trace = append(trace, fmt.Sprintf("session %s (agent): %s %v", id, st.State, st.Reasons))
+		if presence.Rank(st.State) > presence.Rank(best.State) ||
+			presence.Rank(st.State) == presence.Rank(best.State) && st.Confidence > best.Confidence {
+			best = st
+		}
+		if st.LastUsed != nil && (lastUsed == nil || st.LastUsed.After(*lastUsed)) {
+			lastUsed = st.LastUsed
+		}
+	}
+
+	merged := best
+	merged.LastUsed, merged.Sessions = lastUsed, sessions
+	if len(ids) > 0 {
+		merged.Trace = append(slices.Clone(best.Trace),
+			append([]string{fmt.Sprintf("system probe: %s %v", base.State, base.Reasons)}, trace...)...)
+	}
+	if snap.Changed = merged.State != e.cur.State; snap.Changed {
+		merged.Previous, merged.Since = e.cur.State, now
+	} else {
+		merged.Previous, merged.Since = e.cur.Previous, e.cur.Since
+	}
+	e.cur = merged
+	snap.Status = merged
+	return snap
+}
+
+// filter drops evidence caused by workloads, recording it in out.
+func (e *Engine) filter(in []sense.Evidence, procs *workload.Procs, out *[]Filtered) []sense.Evidence {
+	kept := in[:0]
+	for _, ev := range in {
 		if !e.appNames && ev.Kind == sense.KindAssertion {
 			ev.Detail = "" // app-supplied text, may name what's playing
 		}
 		if tag, ok := e.reg.Owner(ev.PID, procs); ok {
-			snap.Filtered = append(snap.Filtered, Filtered{ev, tag})
+			*out = append(*out, Filtered{ev, tag})
 			continue
 		}
 		kept = append(kept, ev)
 	}
-	r.Evidence = kept
+	return kept
+}
 
-	e.mu.Lock()
-	snap.Status, snap.Changed = e.machine.Update(r)
-	e.mu.Unlock()
-	return snap
+func (e *Engine) hash(user string) string {
+	if e.userHash == nil || user == "" {
+		return ""
+	}
+	return e.userHash(user)
 }
 
 func (e *Engine) SetOverride(mode string, d time.Duration, sticky bool) error {
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	return e.machine.SetOverride(mode, time.Now(), d, sticky)
+	now := e.clock()
+	if err := e.base.SetOverride(mode, now, d, sticky); err != nil {
+		return err
+	}
+	for _, a := range e.agents {
+		_ = a.m.SetOverride(mode, now, d, sticky)
+	}
+	e.ov = &overrideReq{mode, now, d, sticky}
+	return nil
+}
+
+// AgentConnect registers the agent for a session, replacing an older one,
+// and returns its generation for the calls below.
+func (e *Engine) AgentConnect(info osession.Info) uint64 {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.gen++
+	m := presence.New(e.pcfg)
+	now := e.clock()
+	// Only input from now on counts: a fresh session's idle counter may
+	// start at logon, which on an auto-logon machine is not a person.
+	m.LatchAfter(now)
+	if e.ov != nil && e.base.OverrideMode() == e.ov.mode {
+		_ = m.SetOverride(e.ov.mode, e.ov.at, e.ov.d, e.ov.sticky)
+	}
+	e.agents[info.ID] = &agent{info: info, gen: e.gen, m: m}
+	return e.gen
+}
+
+// AgentReading stores the latest reading from the agent of generation gen.
+func (e *Engine) AgentReading(session string, gen uint64, r sense.Reading) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if a := e.agents[session]; a != nil && a.gen == gen {
+		a.last, a.at = r, e.clock()
+	}
+}
+
+// AgentGone removes the agent if it's still the current one for its session.
+func (e *Engine) AgentGone(session string, gen uint64) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if a := e.agents[session]; a != nil && a.gen == gen {
+		delete(e.agents, session)
+		return true
+	}
+	return false
+}
+
+// HasAgent reports whether an agent is connected for the session.
+func (e *Engine) HasAgent(session string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.agents[session] != nil
 }

@@ -23,26 +23,30 @@ func logPath() string {
 	return filepath.Join(home, "Library", "Logs", "used.log")
 }
 
-func plist(exe, logPath string) string {
+func plist(exe, logPath string, args ...string) string {
+	var argv string
+	for _, a := range append([]string{exe}, args...) {
+		argv += "<string>" + html.EscapeString(a) + "</string>"
+	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
 	<key>Label</key><string>%s</string>
 	<key>ProgramArguments</key>
-	<array><string>%s</string><string>daemon</string></array>
+	<array>%s</array>
 	<key>RunAtLoad</key><true/>
 	<key>KeepAlive</key><true/>
 	<key>StandardErrorPath</key><string>%s</string>
 	<key>StandardOutPath</key><string>%s</string>
 </dict>
 </plist>
-`, label, html.EscapeString(exe), html.EscapeString(logPath), html.EscapeString(logPath))
+`, label, argv, html.EscapeString(logPath), html.EscapeString(logPath))
 }
 
 func install(exe string) (string, error) {
 	_ = run("launchctl", "bootout", domain()+"/"+label) // replace a previous install
-	if err := write(plistPath(), plist(exe, logPath())); err != nil {
+	if err := write(plistPath(), plist(exe, logPath(), "daemon")); err != nil {
 		return "", err
 	}
 	if err := run("launchctl", "bootstrap", domain(), plistPath()); err != nil {
