@@ -234,12 +234,34 @@ SYSTEM and Administrators only; a hold from a login session was allowed; an
 unprivileged `used exec` was refused with 403. The spawner turned itself off
 correctly when not running as LocalSystem.
 
-Still needs an installed service:
-- [ ] Windows: the service starts an agent in the console session and in
-      RDP sessions, and starts it again after the agent is killed.
-- [ ] Linux: `systemctl --global` agent in GNOME/KDE; peer UID check;
-      `GetSessionByPID`.
-- [ ] macOS: agent LaunchAgent in the console session; `LOCAL_PEERCRED`.
+### CI run on GitHub runners (2026-12-12, one-off)
+
+A one-off workflow installed the system service on ubuntu-latest,
+macos-latest and windows-latest and checked it (the workflow was
+temporary and isn't in the repo). All checks pass:
+
+- On all three: install, service running, binary in the protected path,
+  `used status` from a normal user, machine ID in the system dir,
+  `/v1/shutdown` refused even for root/admin, root/admin can register a
+  workload, per-user `used install` refused, uninstall removes the
+  service, the binary and the agent unit/plist and keeps the config.
+- Linux: nobody logged in → `no_session`; `used history --exit-code` = 0;
+  socket `0666`, token `600 root` and unreadable for the runner user; a
+  plain user's `used exec` and hold are refused with 403.
+- macOS: the same permissions and refusals; the agent LaunchAgent
+  connected in the console session and disconnected cleanly at uninstall.
+- Windows: the service runs as LocalSystem; token ACL SYSTEM +
+  Administrators only; the service started an agent in the runner's
+  session, which showed up in `presence.sessions`; killing it produced
+  `agent lost`, and the service started a new one 30 s later.
+- It found one bug: on Windows, uninstall left the binary behind because
+  agents were still running from it. Fixed: uninstall now stops them and
+  waits for them to exit.
+
+Not covered by CI (no human, no desktop session on the runners):
+- [ ] Real input through an agent on Linux/macOS (GNOME/KDE agent unit).
+- [ ] Windows: an agent in an RDP session; lock, then unlock → `active`.
+- [ ] A reboot with nobody logging in, and the end-to-end WoL flow.
 
 ## Rough size
 
