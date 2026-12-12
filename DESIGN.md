@@ -190,6 +190,24 @@ Headless machines (no agent ever connects): presence derives from logind
 sessions / SSH / console TTY input; reported with low confidence and
 `agent: "none"`.
 
+Without an agent (today: always), the system daemon reads what a root /
+LocalSystem process can see on its own:
+
+| OS      | Input                                             | Session                              |
+|---------|---------------------------------------------------|--------------------------------------|
+| Linux   | raw evdev, all devices (login screen included)    | logind seat0 active session; greeter = none |
+| macOS   | IOHIDSystem `HIDIdleTime` (login window included) | console user (`loginwindow` = none); no lock state |
+| Windows | none: only logons and unlocks (`input_source: "session"`) | WTS console session, lock flag, RDP |
+
+- Nobody logged in → `unused`, reason `no_session`, unless there was recent
+  input at the login screen (someone typing there is someone there).
+- It starts at boot, so only input after daemon start counts: an idle
+  counter that begins at boot must not read as a person.
+- Windows: an unlock always counts as input. A logon counts per
+  `presence.logon_is_input`: `auto` (default) skips an automatic logon
+  (`AutoAdminLogon = 1`) within 5 min of boot — the usual case on machines
+  woken by WoL — and counts every other; `always`; `never`.
+
 IPC: Unix domain socket (`/run/used/used.sock`, macOS
 `/var/run/used/used.sock`) or Windows named pipe (`\\.\pipe\used`). Peer
 identity via `SO_PEERCRED` / `LOCAL_PEERPID` + `getpeereid` /
@@ -453,6 +471,7 @@ used history [--since D|T] [--json] [--exit-code]
 used exec --tag T -- cmd    run as ignored workload
 used hold [--for D] / used release [--for D]
 used install / uninstall    register daemon + session agent
+used install --system       boot-time service (admin): binary → protected path
 used update [--check]       self-update from GitHub releases (checksum-verified)
 used config check           validate config, list rule warnings
 used version
@@ -504,6 +523,7 @@ evidence_hold      = "30s"
 lock_is_unused     = true
 count_remote_input = false
 linux_raw_input    = false         # read /dev/input (needs `input` group)
+logon_is_input     = "auto"        # system daemon on Windows: auto | always | never (§3)
 unattributed       = 0.0           # weight multiplier for evidence without a PID; 0 ignores it
 signals = { fullscreen = 1.0, camera_mic = 1.0, audio = 0.7, assertion = 0.6 }  # 0 disables
 
@@ -668,6 +688,15 @@ Done (first cut):
   stream, signed webhooks with backoff, MQTT (retained state/status,
   last will, Home Assistant discovery), `daemon.started` event, desktop
   notifications, `used tray`.
+- System daemon (phase A of the split, docs/plan-daemon-agent-split.md):
+  `used daemon --system` / `used install --system` as a systemd system
+  unit, LaunchDaemon or Windows service (LocalSystem, restart on failure).
+  System config/machine ID in `/etc/used`, `/Library/Application
+  Support/used`, `%ProgramData%\used` (seeded from the installing user's);
+  binary copied to `/usr/local/bin` or `%ProgramFiles%\used`. Socket
+  `/run/used/used.sock`, `/var/run/used/used.sock`, Windows named pipe
+  `\\.\pipe\used` (go-winio). Agent-less probes per §3; the CLI tries the
+  system daemon first, then the per-user one.
 - `history`: in-memory transition log, `GET /v1/history`, `used history`,
   `presence.last_used` in every payload.
 - CLI: `status`, `watch`, `history`, `explain`, `daemon`, `exec`, `hold`, `release`,
@@ -675,8 +704,13 @@ Done (first cut):
 
 Deviations from the sections above, for now:
 
-- Single process (`used daemon`) running as the user; no daemon/agent split
-  (§3) yet. Cross-user workload metrics depend on what the OS lets an
+- No session agent yet (phase B): the system daemon sees no fullscreen,
+  audio or lock evidence on Windows/macOS, and on Windows no input after
+  logon/unlock. The per-user mode (`used install`) still runs everything
+  in one process as the user.
+- System socket/pipe is open to all local users for every endpoint except
+  `shutdown` (phase C adds per-request access control).
+- Per-user mode: single process (`used daemon`) running as the user. Cross-user workload metrics depend on what the OS lets an
   unprivileged process see: fine on Linux (/proc, cgroups) and Windows,
   limited on macOS for root-owned workloads.
 - Windows autostart briefly flashes a console window before `--background`

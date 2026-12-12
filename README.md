@@ -17,6 +17,14 @@ curl -fsSL https://raw.githubusercontent.com/KilianSen/used/master/install.sh | 
 irm https://raw.githubusercontent.com/KilianSen/used/master/install.ps1 | iex          # Windows
 ```
 
+To run from boot, before anyone logs in (e.g. machines woken by Wake-on-LAN),
+install the system service instead (admin/root; replaces the per-user one):
+
+```sh
+sudo used install --system      # macOS / Linux
+used install --system           # Windows, from an elevated prompt
+```
+
 Update: `used update` (or `used update --check`). It fetches the latest
 release, verifies its checksum, swaps the binary and restarts the daemon if
 `used install` set it up. `--version v0.2.0` pins or rolls back.

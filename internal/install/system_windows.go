@@ -1,0 +1,153 @@
+package install
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"time"
+
+	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/svc"
+	"golang.org/x/sys/windows/svc/mgr"
+
+	"github.com/KilianSen/used/internal/config"
+)
+
+const serviceName = "used" // must match cmd/used's svc.Run name
+
+func systemBinary() string {
+	dir := os.Getenv("ProgramFiles")
+	if dir == "" {
+		dir = `C:\Program Files`
+	}
+	return filepath.Join(dir, "used", "used.exe")
+}
+
+func systemLog() string { return filepath.Join(config.SystemDir(), "used.log") }
+
+func isAdmin() bool { return windows.GetCurrentProcessToken().IsElevated() }
+
+func systemInstalled() bool {
+	m, err := mgr.Connect()
+	if err != nil {
+		return false
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(serviceName)
+	if err != nil {
+		return false
+	}
+	s.Close()
+	return true
+}
+
+// protectDir: ProgramData lets ordinary users add files to subfolders, so
+// reset the ACL to SYSTEM and Administrators full control, users read-only.
+func protectDir(dir string) error {
+	return run("icacls", dir, "/inheritance:r",
+		"/grant:r", "*S-1-5-18:(OI)(CI)F", "*S-1-5-32-544:(OI)(CI)F", "*S-1-5-32-545:(OI)(CI)RX")
+}
+
+func installSystem(exe string) (string, error) {
+	m, err := mgr.Connect()
+	if err != nil {
+		return "", err
+	}
+	defer m.Disconnect()
+	args := []string{"daemon", "--system", "--log", systemLog()}
+	cfg := mgr.Config{
+		StartType:   mgr.StartAutomatic,
+		DisplayName: "used (presence detection)",
+		Description: "Reports whether someone is using this machine. https://github.com/KilianSen/used",
+	}
+	s, err := m.OpenService(serviceName)
+	if err == nil { // reinstall: point the existing service at the new binary
+		cfg.BinaryPathName = syscallQuote(exe, args)
+		err = s.UpdateConfig(cfg)
+	} else {
+		s, err = m.CreateService(serviceName, exe, cfg, args...)
+	}
+	if err != nil {
+		return "", err
+	}
+	defer s.Close()
+	restart := mgr.RecoveryAction{Type: mgr.ServiceRestart, Delay: 5 * time.Second}
+	_ = s.SetRecoveryActions([]mgr.RecoveryAction{restart, restart, restart}, 24*60*60)
+	if err := s.Start(); err != nil {
+		return "", err
+	}
+	removed := ""
+	if installed() { // the per-user autostart is now redundant
+		if _, err := uninstall(); err == nil {
+			removed = "\n  removed this user's autostart (HKCU Run); the per-user daemon stops at logoff"
+		}
+	}
+	return fmt.Sprintf("Windows service %q (automatic, LocalSystem)\n  runs  %s\n  logs  %s%s",
+		serviceName, syscallQuote(exe, args), systemLog(), removed), nil
+}
+
+func syscallQuote(exe string, args []string) string {
+	s := windows.EscapeArg(exe)
+	for _, a := range args {
+		s += " " + windows.EscapeArg(a)
+	}
+	return s
+}
+
+func uninstallSystem() (string, error) {
+	m, err := mgr.Connect()
+	if err != nil {
+		return "", err
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(serviceName)
+	if err != nil {
+		return "", fmt.Errorf("service %q is not installed", serviceName)
+	}
+	defer s.Close()
+	_ = stop(s)
+	if err := s.Delete(); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("removed Windows service %q", serviceName), nil
+}
+
+func startSystem() error {
+	return withService(func(s *mgr.Service) error { return s.Start() })
+}
+
+func stopSystem() error { return withService(stop) }
+
+func withService(fn func(*mgr.Service) error) error {
+	m, err := mgr.Connect()
+	if err != nil {
+		return err
+	}
+	defer m.Disconnect()
+	s, err := m.OpenService(serviceName)
+	if err != nil {
+		return err
+	}
+	defer s.Close()
+	return fn(s)
+}
+
+// stop asks the service to stop and waits until it has, so its binary can
+// be replaced.
+func stop(s *mgr.Service) error {
+	st, err := s.Control(svc.Stop)
+	if err != nil {
+		return err
+	}
+	for deadline := time.Now().Add(15 * time.Second); st.State != svc.Stopped; {
+		if time.Now().After(deadline) {
+			return errors.New("service did not stop within 15s")
+		}
+		time.Sleep(200 * time.Millisecond)
+		if st, err = s.Query(); err != nil {
+			return err
+		}
+	}
+	return nil
+}

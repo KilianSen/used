@@ -24,6 +24,10 @@ import (
 )
 
 type Config struct {
+	// System: loaded for the system daemon (`used daemon --system`), which
+	// uses the system paths below instead of the user's.
+	System bool `toml:"-"`
+
 	Socket   string `toml:"socket"`
 	Presence struct {
 		Preset           string             `toml:"preset"`
@@ -34,7 +38,8 @@ type Config struct {
 		LockIsUnused     bool               `toml:"lock_is_unused"`
 		CountRemoteInput bool               `toml:"count_remote_input"`
 		LinuxRawInput    bool               `toml:"linux_raw_input"`
-		Signals          map[string]float64 `toml:"signals"` // evidence kind → weight, 0 disables
+		LogonIsInput     string             `toml:"logon_is_input"` // system daemon on Windows: auto | always | never
+		Signals          map[string]float64 `toml:"signals"`        // evidence kind → weight, 0 disables
 		Unattributed     float64            `toml:"unattributed"`
 	} `toml:"presence"`
 	Ignore    []workload.Rule `toml:"ignore"`
@@ -59,6 +64,7 @@ func Default(preset string) (Config, error) {
 	p.IdleAfter, p.UnusedAfter, p.PresentMax = 2*time.Minute, 10*time.Minute, 45*time.Minute
 	p.EvidenceHold = 30 * time.Second
 	p.LockIsUnused = true
+	p.LogonIsInput = "auto"
 	p.Signals = map[string]float64{
 		sense.KindFullscreen: 1.0,
 		sense.KindCamera:     1.0,
@@ -127,6 +133,11 @@ func (c Config) validate() error {
 	if p.IdleAfter <= 0 || p.UnusedAfter < p.IdleAfter || p.PresentMax < p.UnusedAfter {
 		return errors.New("presence: need 0 < idle_after <= unused_after <= present_max")
 	}
+	switch p.LogonIsInput {
+	case "auto", "always", "never":
+	default:
+		return fmt.Errorf("presence.logon_is_input: want auto, always or never, got %q", p.LogonIsInput)
+	}
 	if c.Report.Heartbeat < time.Second {
 		return errors.New("report.heartbeat must be at least 1s")
 	}
@@ -143,10 +154,63 @@ func (c Config) PresenceConfig() presence.Config {
 	}
 }
 
-// SocketPath is where the daemon listens: per user, private.
+// SystemDir holds the system daemon's config and machine ID
+// ($USED_SYSTEM_DIR overrides it, for tests).
+func SystemDir() string {
+	if d := os.Getenv("USED_SYSTEM_DIR"); d != "" {
+		return d
+	}
+	switch runtime.GOOS {
+	case "windows":
+		dir := os.Getenv("ProgramData")
+		if dir == "" {
+			dir = `C:\ProgramData`
+		}
+		return filepath.Join(dir, "used")
+	case "darwin":
+		return "/Library/Application Support/used"
+	}
+	return "/etc/used"
+}
+
+// SystemPath is $USED_CONFIG or the system config file.
+func SystemPath() string {
+	if p := os.Getenv("USED_CONFIG"); p != "" {
+		return p
+	}
+	return filepath.Join(SystemDir(), "config.toml")
+}
+
+// LoadSystem loads the system daemon's config.
+func LoadSystem() (Config, error) {
+	c, err := Load(SystemPath())
+	c.System = true
+	return c, err
+}
+
+// SystemSocket is where the system daemon listens; reachable by every local
+// user. On Windows it is a named pipe: AF_UNIX there can't tell who's calling.
+func SystemSocket() string {
+	if p := os.Getenv("USED_SYSTEM_SOCKET"); p != "" {
+		return p
+	}
+	switch runtime.GOOS {
+	case "windows":
+		return `\\.\pipe\used`
+	case "darwin":
+		return "/var/run/used/used.sock"
+	}
+	return "/run/used/used.sock"
+}
+
+// SocketPath is where this config's daemon listens: the system socket, or a
+// private per-user one.
 func (c Config) SocketPath() string {
 	if c.Socket != "" {
 		return c.Socket
+	}
+	if c.System {
+		return SystemSocket()
 	}
 	if p := os.Getenv("USED_SOCKET"); p != "" {
 		return p
@@ -160,13 +224,26 @@ func (c Config) SocketPath() string {
 	return filepath.Join(os.TempDir(), "used.sock") // per-user on macOS and Windows
 }
 
-// MachineID returns a stable random ID, created on first use.
-func MachineID() string {
+// UserMachineIDPath is where a per-user daemon keeps the machine ID.
+func UserMachineIDPath() string {
 	dir, err := os.UserConfigDir()
 	if err != nil {
+		return ""
+	}
+	return filepath.Join(dir, "used", "machine-id")
+}
+
+// MachineID returns a stable random ID, created on first use. The system
+// daemon keeps its own; `used install --system` seeds it from the user's so
+// the ID survives the switch.
+func (c Config) MachineID() string {
+	path := UserMachineIDPath()
+	if c.System {
+		path = filepath.Join(SystemDir(), "machine-id")
+	}
+	if path == "" {
 		return "unknown"
 	}
-	path := filepath.Join(dir, "used", "machine-id")
 	if b, err := os.ReadFile(path); err == nil && len(b) > 0 {
 		return string(b)
 	}

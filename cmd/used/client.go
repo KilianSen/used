@@ -9,23 +9,41 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 
 	"github.com/KilianSen/used/internal/config"
+	"github.com/KilianSen/used/internal/ipc"
 )
 
 var errNoDaemon = errors.New("daemon not running (start it with `used daemon`)")
 
-// client talks to the daemon's local API over its unix socket.
+// client talks to the daemon's local API: the system daemon if one runs,
+// else the user's own.
 type client struct{ http *http.Client }
 
 func dial(cfg config.Config) *client {
-	sock := cfg.SocketPath()
+	paths := endpoints(cfg)
 	return &client{http: &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			var d net.Dialer
-			return d.DialContext(ctx, "unix", sock)
+			var err error
+			for _, p := range paths {
+				var c net.Conn
+				if c, err = ipc.Dial(ctx, p); err == nil {
+					return c, nil
+				}
+			}
+			return nil, err
 		},
 	}}}
+}
+
+// endpoints: an explicitly configured socket only; otherwise the system
+// daemon's, then the per-user one.
+func endpoints(cfg config.Config) []string {
+	if cfg.Socket != "" || cfg.System || os.Getenv("USED_SOCKET") != "" {
+		return []string{cfg.SocketPath()}
+	}
+	return []string{config.SystemSocket(), cfg.SocketPath()}
 }
 
 func (c *client) get(path string, out any) error        { return c.do("GET", path, nil, out) }

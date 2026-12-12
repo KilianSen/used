@@ -120,3 +120,30 @@ func TestLastUsed(t *testing.T) {
 		t.Fatalf("unused keeps the last used tick: %s, last_used = %v", s.State, s.LastUsed)
 	}
 }
+
+func TestSystemDaemon(t *testing.T) {
+	t0 := time.Date(2026, 12, 12, 6, 0, 0, 0, time.UTC)
+	m := New(cfg)
+	m.LatchAfter(t0) // daemon started at boot
+	read := func(at time.Duration, r sense.Reading) Status {
+		r.At = t0.Add(at)
+		s, _ := m.Update(r)
+		return s
+	}
+	// HID idle counts from boot: not input.
+	if s := read(30*time.Second, sense.Reading{Idle: 40 * time.Second, Source: sense.SourceHID, NoSession: true}); s.State != Unused || s.Reasons[0] != "no_session" {
+		t.Fatalf("boot: %s %v", s.State, s.Reasons)
+	}
+	// Someone types at the login screen.
+	if s := read(time.Minute, sense.Reading{Idle: 0, Source: sense.SourceHID, NoSession: true}); s.State != Active {
+		t.Fatalf("login screen input: %s %v", s.State, s.Reasons)
+	}
+	// …and walks away without logging in.
+	if s := read(15*time.Minute, sense.Reading{Idle: 14 * time.Minute, Source: sense.SourceHID, NoSession: true}); s.State != Unused || s.Reasons[0] != "no_session" {
+		t.Fatalf("left login screen: %s %v", s.State, s.Reasons)
+	}
+	// Windows service: logon is the only input it sees.
+	if s := read(16*time.Minute, sense.Reading{Idle: 0, Source: sense.SourceSession}); s.State != Active || s.Confidence != 0.5 {
+		t.Fatalf("logon: %s %v %.2f", s.State, s.Reasons, s.Confidence)
+	}
+}

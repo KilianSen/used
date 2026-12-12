@@ -4,10 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
-	"errors"
-	"fmt"
 	"log/slog"
-	"net"
 	"net/http"
 	"os"
 	"runtime"
@@ -19,6 +16,7 @@ import (
 	"github.com/KilianSen/used/internal/bus"
 	"github.com/KilianSen/used/internal/config"
 	"github.com/KilianSen/used/internal/history"
+	"github.com/KilianSen/used/internal/ipc"
 	"github.com/KilianSen/used/internal/metrics"
 	"github.com/KilianSen/used/internal/mqtt"
 	"github.com/KilianSen/used/internal/notify"
@@ -72,7 +70,9 @@ type Daemon struct {
 
 // Build wires an engine from config. Shared by the daemon and one-shot CLI.
 func Build(cfg config.Config) (*Engine, *workload.Registry, error) {
-	probe, err := sense.New(sense.Options{RawInput: cfg.Presence.LinuxRawInput})
+	probe, err := sense.New(sense.Options{
+		RawInput: cfg.Presence.LinuxRawInput, System: cfg.System, LogonIsInput: cfg.Presence.LogonIsInput,
+	})
 	if err != nil {
 		return nil, nil, err
 	}
@@ -80,7 +80,11 @@ func Build(cfg config.Config) (*Engine, *workload.Registry, error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	return NewEngine(probe, presence.New(cfg.PresenceConfig()), reg, cfg.Report.AppNames), reg, nil
+	m := presence.New(cfg.PresenceConfig())
+	if cfg.System {
+		m.LatchAfter(time.Now()) // runs from boot: only input from now on counts
+	}
+	return NewEngine(probe, m, reg, cfg.Report.AppNames), reg, nil
 }
 
 func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
@@ -92,14 +96,14 @@ func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
 	return &Daemon{
 		cfg: cfg, log: log, engine: engine, reg: reg,
 		metrics: metrics.NewCollector(), bus: bus.New(), hist: history.New(history.DefaultMax),
-		machine: MachineInfo{ID: config.MachineID(), Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH, Labels: cfg.Report.Labels},
+		machine: MachineInfo{ID: cfg.MachineID(), Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH, Labels: cfg.Report.Labels},
 	}, nil
 }
 
 func (d *Daemon) Run(ctx context.Context) error {
 	ctx, d.stop = context.WithCancel(ctx)
 	defer d.stop()
-	ln, err := listen(d.cfg.SocketPath())
+	ln, err := ipc.Listen(d.cfg.SocketPath(), d.cfg.System)
 	if err != nil {
 		return err
 	}
@@ -109,7 +113,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		sctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(sctx)
-		_ = os.Remove(d.cfg.SocketPath())
+		ipc.Cleanup(d.cfg.SocketPath())
 	}()
 
 	// Build every sink before starting any, so a config error leaks nothing.
@@ -142,7 +146,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 		wg.Go(func() { s.Run(ctx, ch) })
 	}
 
-	d.log.Info("used is watching", "socket", d.cfg.SocketPath(), "sinks", len(sinks), "preset", d.cfg.Presence.Preset)
+	d.log.Info("used is watching", "socket", d.cfg.SocketPath(), "system", d.cfg.System, "sinks", len(sinks), "preset", d.cfg.Presence.Preset)
 	d.sample()
 	d.step()
 	d.publish("daemon.started", nil)
@@ -215,24 +219,4 @@ func (d *Daemon) publish(kind string, lease *workload.Lease) {
 		return
 	}
 	d.bus.Publish(bus.Msg{Type: kind, ID: ev.ID, Body: body})
-}
-
-// listen opens the API socket, refusing to steal it from a running daemon.
-func listen(path string) (net.Listener, error) {
-	if len(path) > 103 { // sun_path limit on macOS (Linux: 107)
-		return nil, fmt.Errorf("socket path too long (%d bytes, max 103): %s", len(path), path)
-	}
-	if c, err := net.Dial("unix", path); err == nil {
-		c.Close()
-		return nil, fmt.Errorf("another used daemon is already listening on %s", path)
-	}
-	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
-		return nil, err
-	}
-	ln, err := net.Listen("unix", path)
-	if err != nil {
-		return nil, err
-	}
-	_ = os.Chmod(path, 0o600)
-	return ln, nil
 }

@@ -67,6 +67,7 @@ var sourceTrust = map[string]float64{
 	sense.SourceX11:        0.8,
 	sense.SourceOS:         0.8,
 	sense.SourceLogind:     0.5,
+	sense.SourceSession:    0.5,
 	sense.SourceNone:       0.3,
 }
 
@@ -81,6 +82,11 @@ type Machine struct {
 }
 
 func New(cfg Config) *Machine { return &Machine{cfg: cfg, ov: Override{Mode: "none"}} }
+
+// LatchAfter makes only input after t count, as if the machine had been
+// unused until then. The system daemon calls it at start: it runs from boot,
+// and an idle counter that starts at boot must not read as someone typing.
+func (m *Machine) LatchAfter(t time.Time) { m.unusedAt = t }
 
 // SetOverride sets hold/release ("none" clears). A zero `for` lasts until cleared.
 func (m *Machine) SetOverride(mode string, now time.Time, d time.Duration, sticky bool) error {
@@ -131,6 +137,8 @@ func (m *Machine) Update(r sense.Reading) (s Status, changed bool) {
 		state, reasons, conf = Present, []string{"override:hold"}, 1
 	case m.ov.Mode == "release":
 		state, reasons, conf = Unused, []string{"override:release"}, 1
+	case r.NoSession && !(usable && latched && r.Idle < m.cfg.UnusedAfter): // typing at the login screen still counts
+		state, reasons, conf = Unused, []string{"no_session"}, 1
 	case r.Locked && m.cfg.LockIsUnused:
 		state, reasons, conf = Unused, []string{"locked"}, 1
 	case !usable && r.Remote:

@@ -12,7 +12,7 @@ import (
 )
 
 // Framework handles, valid after Load.
-var CoreGraphics, IOKit, CoreFoundation, CoreAudio uintptr
+var CoreGraphics, IOKit, CoreFoundation, CoreAudio, SystemConfiguration uintptr
 
 var (
 	once    sync.Once
@@ -44,7 +44,7 @@ func Load() error {
 		for _, fw := range []struct {
 			dst  *uintptr
 			name string
-		}{{&CoreGraphics, "CoreGraphics"}, {&IOKit, "IOKit"}, {&CoreFoundation, "CoreFoundation"}, {&CoreAudio, "CoreAudio"}} {
+		}{{&CoreGraphics, "CoreGraphics"}, {&IOKit, "IOKit"}, {&CoreFoundation, "CoreFoundation"}, {&CoreAudio, "CoreAudio"}, {&SystemConfiguration, "SystemConfiguration"}} {
 			h, err := purego.Dlopen(fwRoot+fw.name+".framework/"+fw.name, purego.RTLD_LAZY|purego.RTLD_GLOBAL)
 			if err != nil {
 				loadErr = fmt.Errorf("load %s: %w", fw.name, err)

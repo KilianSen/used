@@ -56,6 +56,12 @@ func (d *Daemon) routes() http.Handler {
 		reply(w, http.StatusOK, d.hist.Query(since, now))
 	})
 	mux.HandleFunc("POST /v1/shutdown", func(w http.ResponseWriter, r *http.Request) {
+		if d.cfg.System {
+			// Every local user can reach the system socket; stopping the
+			// service is for the service manager.
+			fail(w, http.StatusForbidden, "this is the system daemon: stop it with the service manager (or `used uninstall --system`)")
+			return
+		}
 		d.log.Info("shutdown requested")
 		w.WriteHeader(http.StatusNoContent)
 		go d.stop()
