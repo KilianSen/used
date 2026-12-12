@@ -1,7 +1,15 @@
 # Plan: daemon/agent split (milestone 3)
 
-Status: **Phases A, B and C implemented.** None of it has been tested as an
-installed service yet; see "Verification" at the end.
+> **Status (v0.4.0):** this is the historical plan. Phases A–C shipped in
+> v0.3.0; the fixes from the v0.3.0 review ("Review of v0.3.0 and fixes"
+> below) shipped in v0.4.0. Some details changed on the way (e.g. Linux
+> agents start via XDG autostart, not a systemd user unit; agents give up
+> after 10 minutes, not one; the Windows service waits 10 s after a restart
+> before starting agents). For current behaviour see DESIGN.md (§3, §6.6,
+> §9 and §13).
+
+Status at the time: **Phases A, B and C implemented.** None of it had been
+tested as an installed service yet; see "Verification" at the end.
 
 Decisions (2026-12-12):
 - Q1: the Windows logon rule is configurable:
