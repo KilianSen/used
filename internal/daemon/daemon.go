@@ -3,6 +3,8 @@ package daemon
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -39,7 +41,14 @@ type Event struct {
 	Presence  presence.Status  `json:"presence"`
 	Workloads []workload.Lease `json:"workloads"`
 	Metrics   *metrics.Sample  `json:"metrics,omitempty"`
-	Lease     *workload.Lease  `json:"lease,omitempty"` // workload.started / workload.ended
+	Lease     *workload.Lease  `json:"lease,omitempty"`   // workload.started / workload.ended
+	Session   *SessionRef      `json:"session,omitempty"` // agent.lost
+}
+
+// SessionRef names a login session in an event.
+type SessionRef struct {
+	ID       string `json:"id"`
+	UserHash string `json:"user_hash,omitempty"`
 }
 
 type MachineInfo struct {
@@ -62,6 +71,9 @@ type Daemon struct {
 	machine MachineInfo
 	seq     atomic.Uint64
 
+	spawnLast map[string]time.Time // Windows: when we last started an agent per session
+	spawnOff  bool
+
 	mu   sync.RWMutex
 	last Snapshot
 	smp  metrics.Sample
@@ -81,10 +93,20 @@ func Build(cfg config.Config) (*Engine, *workload.Registry, error) {
 		return nil, nil, err
 	}
 	m := presence.New(cfg.PresenceConfig())
+	e := NewEngine(probe, m, reg, cfg.Report.AppNames)
 	if cfg.System {
 		m.LatchAfter(time.Now()) // runs from boot: only input from now on counts
+		id := cfg.MachineID()
+		e.WithAgents(cfg.PresenceConfig(), func(user string) string { return UserHash(id, user) })
 	}
-	return NewEngine(probe, m, reg, cfg.Report.AppNames), reg, nil
+	return e, reg, nil
+}
+
+// UserHash identifies a user in payloads without naming them: salted with
+// the machine ID, so it can't be matched across machines.
+func UserHash(machineID, user string) string {
+	sum := sha256.Sum256([]byte(machineID + "\x00" + user))
+	return hex.EncodeToString(sum[:8])
 }
 
 func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
@@ -153,12 +175,21 @@ func (d *Daemon) Run(ctx context.Context) error {
 
 	tick := time.NewTicker(time.Second)
 	beat := time.NewTicker(d.cfg.Report.Heartbeat)
+	agents := time.NewTicker(5 * time.Second)
 	defer tick.Stop()
 	defer beat.Stop()
+	defer agents.Stop()
+	if d.cfg.System {
+		d.spawnAgents()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return nil
+		case <-agents.C:
+			if d.cfg.System {
+				d.spawnAgents()
+			}
 		case <-tick.C:
 			d.step()
 		case <-beat.C:
@@ -175,6 +206,9 @@ func (d *Daemon) step() {
 	d.mu.Unlock()
 	for _, l := range snap.Ended {
 		d.publish("workload.ended", &l)
+	}
+	for _, s := range snap.Lost {
+		d.agentLost(s, "stopped reporting")
 	}
 	if snap.Changed {
 		s := snap.Status
@@ -211,7 +245,12 @@ func (d *Daemon) event(kind string, lease *workload.Lease) Event {
 }
 
 func (d *Daemon) publish(kind string, lease *workload.Lease) {
+	d.publishEv(kind, lease, nil)
+}
+
+func (d *Daemon) publishEv(kind string, lease *workload.Lease, session *SessionRef) {
 	ev := d.event(kind, lease)
+	ev.Session = session
 	ev.Seq = d.seq.Add(1)
 	body, err := json.Marshal(ev)
 	if err != nil {

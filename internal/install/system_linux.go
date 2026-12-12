@@ -6,9 +6,14 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+
+	"github.com/KilianSen/used/internal/osession"
 )
 
-const systemUnit = "/etc/systemd/system/used.service"
+const (
+	systemUnit = "/etc/systemd/system/used.service"
+	agentUnit  = "/etc/systemd/user/used-agent.service" // every user's graphical session
+)
 
 func systemBinary() string { return "/usr/local/bin/used" }
 
@@ -48,17 +53,55 @@ WantedBy=multi-user.target
 			return "", err
 		}
 	}
-	return fmt.Sprintf("systemd unit %s (starts at boot)\n  runs  %s daemon --system\n  logs  journalctl -u used%s",
-		systemUnit, exe, userInstallHint()), nil
+	agent, err := installAgent(exe)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("systemd unit %s (starts at boot)\n  runs  %s daemon --system\n  logs  journalctl -u used\n  %s%s",
+		systemUnit, exe, agent, userInstallHint()), nil
+}
+
+// installAgent enables `used agent` in every user's graphical session and
+// starts it in the sessions that are already open.
+func installAgent(exe string) (string, error) {
+	unit := fmt.Sprintf(`[Unit]
+Description=used session agent: reports this session to the used system daemon
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+ExecStart="%s" agent
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=graphical-session.target
+`, strings.ReplaceAll(exe, `"`, `\"`))
+	if err := write(agentUnit, unit); err != nil {
+		return "", err
+	}
+	if err := run("systemctl", "--global", "enable", "used-agent.service"); err != nil {
+		return "", err
+	}
+	for _, s := range osession.List() {
+		_ = run("systemctl", "--user", "-M", s.User+"@", "daemon-reload")
+		_ = run("systemctl", "--user", "-M", s.User+"@", "restart", "used-agent.service")
+	}
+	return "agent " + agentUnit + " (every graphical session; logs journalctl --user -u used-agent)", nil
 }
 
 func uninstallSystem() (string, error) {
+	_ = run("systemctl", "--global", "disable", "used-agent.service")
+	for _, s := range osession.List() {
+		_ = run("systemctl", "--user", "-M", s.User+"@", "stop", "used-agent.service")
+	}
+	_ = os.Remove(agentUnit)
 	_ = run("systemctl", "disable", "--now", "used.service")
 	if err := os.Remove(systemUnit); err != nil && !os.IsNotExist(err) {
 		return "", err
 	}
 	_ = run("systemctl", "daemon-reload")
-	return "removed systemd unit " + systemUnit, nil
+	return "removed systemd units " + systemUnit + ", " + agentUnit, nil
 }
 
 func startSystem() error { return run("systemctl", "start", "used.service") }

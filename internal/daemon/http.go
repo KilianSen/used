@@ -1,9 +1,7 @@
 package daemon
 
 import (
-	"context"
 	"encoding/json"
-	"net"
 	"net/http"
 	"time"
 
@@ -46,6 +44,7 @@ func (d *Daemon) routes() http.Handler {
 		reply(w, http.StatusOK, Explain{Snapshot: snap, Leases: d.reg.Leases(), Rules: d.cfg.Ignore, Config: d.cfg.Presence})
 	})
 	mux.HandleFunc("GET /v1/events", d.stream)
+	mux.HandleFunc("POST /v1/agent", d.agentStream)
 	mux.HandleFunc("GET /v1/history", func(w http.ResponseWriter, r *http.Request) {
 		now := time.Now().UTC()
 		since, err := history.ParseSince(r.URL.Query().Get("since"), now)
@@ -166,15 +165,4 @@ func reply(w http.ResponseWriter, code int, v any) {
 
 func fail(w http.ResponseWriter, code int, msg string) {
 	reply(w, code, map[string]string{"error": msg})
-}
-
-type peerKey struct{}
-
-func withPeer(ctx context.Context, c net.Conn) context.Context {
-	return context.WithValue(ctx, peerKey{}, connPID(c))
-}
-
-func peerPID(ctx context.Context) int {
-	pid, _ := ctx.Value(peerKey{}).(int)
-	return pid
 }

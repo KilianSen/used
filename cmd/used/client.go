@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -69,7 +70,12 @@ func (c *client) send(method, path string, body any) (*http.Response, error) {
 			return nil, err
 		}
 	}
-	req, err := http.NewRequest(method, "http://used"+path, &buf)
+	return c.sendBody(method, path, &buf)
+}
+
+// sendBody sends body as is; an io.Pipe streams it.
+func (c *client) sendBody(method, path string, body io.Reader) (*http.Response, error) {
+	req, err := http.NewRequest(method, "http://used"+path, body)
 	if err != nil {
 		return nil, err
 	}

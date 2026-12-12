@@ -34,17 +34,18 @@ type Evidence struct {
 	Detail string `json:"detail,omitempty"`
 }
 
-// Reading is one observation of the local session.
+// Reading is one observation of the local session. Session agents send it
+// to the system daemon as JSON.
 type Reading struct {
-	At     time.Time
-	Idle   time.Duration // time since last trusted input
-	Source string        // one of the Source* constants
-	Locked bool          // locked, switched away, or otherwise not at the console
-	Remote bool          // session is driven remotely (RDP, …)
+	At     time.Time     `json:"at"`
+	Idle   time.Duration `json:"idle_ns"` // time since last trusted input
+	Source string        `json:"source"`  // one of the Source* constants
+	Locked bool          `json:"locked"`  // locked, switched away, or otherwise not at the console
+	Remote bool          `json:"remote"`  // session is driven remotely (RDP, …)
 	// NoSession: nobody is logged in (login screen). Only the system
 	// daemon can see this; a per-user probe always runs inside a session.
-	NoSession bool
-	Evidence  []Evidence
+	NoSession bool       `json:"no_session,omitempty"`
+	Evidence  []Evidence `json:"evidence,omitempty"`
 }
 
 // Options tune what a probe is allowed to use.

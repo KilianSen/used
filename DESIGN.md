@@ -452,6 +452,7 @@ GET  /v1/explain             signals, rule matches, timers — why we're in this
 GET  /v1/history?since=T     transitions since T + "was it used?" summary (§6.8)
 POST /v1/workloads …         see §4.2
 POST /v1/override            { "mode": "hold" | "release", "for": "2h" }
+POST /v1/agent               session agent stream (NDJSON readings; system daemon only)
 GET  /metrics                Prometheus exposition (optional, can bind TCP)
 ```
 
@@ -704,12 +705,13 @@ Done (first cut):
 
 Deviations from the sections above, for now:
 
-- No session agent yet (phase B): the system daemon sees no fullscreen,
-  audio or lock evidence on Windows/macOS, and on Windows no input after
-  logon/unlock. The per-user mode (`used install`) still runs everything
-  in one process as the user.
-- System socket/pipe is open to all local users for every endpoint except
-  `shutdown` (phase C adds per-request access control).
+- Session agents (phase B): `used agent` per login session streams its
+  readings to the system daemon (`POST /v1/agent`); one presence machine
+  per session, machine state = the highest. Started by the Windows service
+  (`CreateProcessAsUser`, restarted after 30 s if missing), a global
+  systemd user unit, or a LaunchAgent. `agent.lost` when one stops while
+  its session lives on. macOS tracks the console session only.
+- Without an agent a session falls back to the agent-less probe (§3).
 - Per-user mode: single process (`used daemon`) running as the user. Cross-user workload metrics depend on what the OS lets an
   unprivileged process see: fine on Linux (/proc, cgroups) and Windows,
   limited on macOS for root-owned workloads.
@@ -717,6 +719,8 @@ Deviations from the sections above, for now:
   hides it; a GUI-subsystem launcher would remove that.
 - Webhook queue is in memory (subscriber buffer), not persisted. MQTT
   drops events while disconnected (retained topics recover).
+- System socket/pipe is open to all local users for every endpoint except
+  `shutdown` (phase C adds per-request access control).
 - No API token; the socket is `0600`.
 - Overrides are reported as `{"mode": …, "until": …}` rather than a string.
 

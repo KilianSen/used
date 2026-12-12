@@ -110,7 +110,7 @@ func uninstallSystem() (string, error) {
 	if err := s.Delete(); err != nil {
 		return "", err
 	}
-	return fmt.Sprintf("removed Windows service %q", serviceName), nil
+	return fmt.Sprintf("removed Windows service %q (its session agents exit within a minute)", serviceName), nil
 }
 
 func startSystem() error {

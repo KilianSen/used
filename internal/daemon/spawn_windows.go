@@ -1,0 +1,80 @@
+package daemon
+
+import (
+	"errors"
+	"os"
+	"strconv"
+	"time"
+	"unsafe"
+
+	"golang.org/x/sys/windows"
+
+	"github.com/KilianSen/used/internal/osession"
+)
+
+// On Windows the service starts the agents itself: one `used agent` per
+// session with a user, launched into that session as that user. A session
+// whose agent is missing (just logged in, or the agent died) gets one again
+// after spawnRetry.
+
+const spawnRetry = 30 * time.Second
+
+func (d *Daemon) spawnAgents() {
+	if d.spawnOff {
+		return
+	}
+	if d.spawnLast == nil {
+		d.spawnLast = map[string]time.Time{}
+	}
+	for _, s := range osession.List() {
+		if d.engine.HasAgent(s.ID) || time.Since(d.spawnLast[s.ID]) < spawnRetry {
+			continue
+		}
+		d.spawnLast[s.ID] = time.Now()
+		err := startAgent(s.ID)
+		switch {
+		case errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD), errors.Is(err, windows.ERROR_ACCESS_DENIED):
+			d.spawnOff = true
+			d.log.Info("not running as LocalSystem: not starting session agents (run `used agent` in each session by hand)")
+			return
+		case err != nil:
+			d.log.Warn("start agent", "session", s.ID, "err", err)
+		default:
+			d.log.Info("started agent", "session", s.ID)
+		}
+	}
+}
+
+func startAgent(session string) error {
+	id, err := strconv.Atoi(session)
+	if err != nil {
+		return err
+	}
+	var tok windows.Token
+	if err := windows.WTSQueryUserToken(uint32(id), &tok); err != nil {
+		return err
+	}
+	defer tok.Close()
+	var env *uint16
+	if windows.CreateEnvironmentBlock(&env, tok, false) == nil {
+		defer windows.DestroyEnvironmentBlock(env)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd, err := windows.UTF16PtrFromString(windows.EscapeArg(exe) + " agent")
+	if err != nil {
+		return err
+	}
+	si := windows.StartupInfo{Desktop: windows.StringToUTF16Ptr(`winsta0\default`)}
+	si.Cb = uint32(unsafe.Sizeof(si))
+	var pi windows.ProcessInformation
+	const flags = windows.CREATE_UNICODE_ENVIRONMENT | windows.CREATE_NO_WINDOW
+	if err := windows.CreateProcessAsUser(tok, nil, cmd, nil, nil, false, flags, env, nil, &si, &pi); err != nil {
+		return err
+	}
+	windows.CloseHandle(pi.Thread)
+	windows.CloseHandle(pi.Process)
+	return nil
+}

@@ -35,6 +35,7 @@ var commands = map[string]command{
 	"history":   {"[--since D] [--json]     was it used since D? (default: daemon start)", cmdHistory},
 	"explain":   {"                         why the machine is in its current state", cmdExplain},
 	"daemon":    {"[--system]               run in the foreground: probe, API, webhooks", cmdDaemon},
+	"agent":     {"                         report this login session to the system daemon (started for you)", cmdAgent},
 	"exec":      {"--tag T [--ttl D] -- cmd run cmd as a workload `used` ignores", cmdExec},
 	"hold":      {"[--for D]                force `present` (I'm here, don't schedule)", override("hold")},
 	"release":   {"[--for D] [--sticky]     force `unused` (I'm off, go ahead)", override("release")},
@@ -47,7 +48,7 @@ var commands = map[string]command{
 	"version":   {"                         print version", func(config.Config, []string) error { fmt.Println("used", version); return nil }},
 }
 
-var order = []string{"status", "watch", "history", "explain", "exec", "hold", "release", "auto", "daemon", "tray", "install", "update", "uninstall", "config", "version"}
+var order = []string{"status", "watch", "history", "explain", "exec", "hold", "release", "auto", "daemon", "agent", "tray", "install", "update", "uninstall", "config", "version"}
 
 func main() {
 	if len(os.Args) < 2 || os.Args[1] == "-h" || os.Args[1] == "--help" || os.Args[1] == "help" {

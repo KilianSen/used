@@ -57,7 +57,32 @@ type Status struct {
 	Reasons     []string         `json:"reasons"`
 	Override    Override         `json:"override"`
 	Evidence    []sense.Evidence `json:"evidence,omitempty"`
-	Trace       []string         `json:"trace,omitempty"` // decision steps, for `used explain`
+	Sessions    []SessionStatus  `json:"sessions,omitempty"` // per login session, from session agents
+	Trace       []string         `json:"trace,omitempty"`    // decision steps, for `used explain`
+}
+
+// SessionStatus is one login session's own state, reported by its agent.
+// The machine's state is the highest of these and the system probe's.
+type SessionStatus struct {
+	ID          string   `json:"id"`
+	UserHash    string   `json:"user_hash,omitempty"` // salted; plain usernames are never sent
+	State       State    `json:"state"`
+	IdleSeconds int64    `json:"idle_seconds"`
+	Locked      bool     `json:"locked"`
+	Remote      bool     `json:"remote"`
+	Confidence  float64  `json:"confidence"`
+	Reasons     []string `json:"reasons"`
+}
+
+// Rank orders states: unused < present < active.
+func Rank(s State) int {
+	switch s {
+	case Active:
+		return 2
+	case Present:
+		return 1
+	}
+	return 0
 }
 
 // How much we trust each input source.
@@ -104,6 +129,9 @@ func (m *Machine) SetOverride(mode string, now time.Time, d time.Duration, stick
 }
 
 func (m *Machine) Status() Status { return m.st }
+
+// OverrideMode is the override in force now ("none" if none).
+func (m *Machine) OverrideMode() string { return m.ov.Mode }
 
 // Update feeds one reading and returns the new status. changed reports a
 // state transition.
