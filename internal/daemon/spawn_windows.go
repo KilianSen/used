@@ -19,16 +19,21 @@ import (
 
 const spawnRetry = 30 * time.Second
 
+// spawnGrace: after the service (re)starts, agents still running from
+// before reconnect within a few seconds (their backoff starts at 1 s);
+// wait this long before starting new ones, so sessions don't get two.
+const spawnGrace = 10 * time.Second
+
 func (d *Daemon) spawnAgents() {
 	if d.spawnOff {
 		return
 	}
 	if d.spawnLast == nil {
-		// First run after (re)start: agents from before the restart are
-		// reconnecting; give them spawnRetry before starting new ones.
+		// First run after (re)start: give agents from before the restart
+		// spawnGrace to reconnect before starting new ones.
 		d.spawnLast = map[string]time.Time{}
 		for _, s := range osession.List() {
-			d.spawnLast[s.ID] = time.Now()
+			d.spawnLast[s.ID] = time.Now().Add(spawnGrace - spawnRetry)
 		}
 		return
 	}
