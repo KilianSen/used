@@ -65,6 +65,13 @@ func (r *Registry) Add(tag string, pid int, ttl time.Duration, meta map[string]s
 	return l, nil
 }
 
+func (r *Registry) Get(id string) (Lease, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	l, ok := r.leases[id]
+	return l, ok
+}
+
 func (r *Registry) Remove(id string) (Lease, bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()

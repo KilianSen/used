@@ -67,8 +67,16 @@ func (d *Daemon) routes() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/workloads", d.addLease)
 	mux.HandleFunc("DELETE /v1/workloads/{id}", func(w http.ResponseWriter, r *http.Request) {
-		l, ok := d.reg.Remove(r.PathValue("id"))
+		l, ok := d.reg.Get(r.PathValue("id"))
 		if !ok {
+			fail(w, http.StatusNotFound, "no such workload")
+			return
+		}
+		if err := d.mayLease(r, l.PID); err != nil {
+			fail(w, http.StatusForbidden, err.Error())
+			return
+		}
+		if l, ok = d.reg.Remove(l.ID); !ok {
 			fail(w, http.StatusNotFound, "no such workload")
 			return
 		}
@@ -76,6 +84,10 @@ func (d *Daemon) routes() http.Handler {
 		w.WriteHeader(http.StatusNoContent)
 	})
 	mux.HandleFunc("POST /v1/override", func(w http.ResponseWriter, r *http.Request) {
+		if err := d.mayOverride(r); err != nil {
+			fail(w, http.StatusForbidden, err.Error())
+			return
+		}
 		var req OverrideRequest
 		dur, ok := decode(w, r, &req, func() string { return req.For })
 		if !ok {
@@ -100,6 +112,10 @@ func (d *Daemon) addLease(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.PID == 0 {
 		req.PID = peerPID(r.Context())
+	}
+	if err := d.mayLease(r, req.PID); err != nil {
+		fail(w, http.StatusForbidden, err.Error())
+		return
 	}
 	l, err := d.reg.Add(req.Tag, req.PID, ttl, req.Meta)
 	if err != nil {

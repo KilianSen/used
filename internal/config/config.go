@@ -45,6 +45,9 @@ type Config struct {
 	Ignore    []workload.Rule `toml:"ignore"`
 	Workloads struct {
 		MaxTTL time.Duration `toml:"max_ttl"`
+		// AllowUserLeases lets any local user register workloads with the
+		// system daemon (by default: root/admin or the token only).
+		AllowUserLeases bool `toml:"allow_user_leases"`
 	} `toml:"workloads"`
 	Report struct {
 		Heartbeat time.Duration     `toml:"heartbeat"`
@@ -180,6 +183,11 @@ func SystemPath() string {
 	}
 	return filepath.Join(SystemDir(), "config.toml")
 }
+
+// TokenPath holds the system daemon's API token: whoever can read it (root,
+// administrators) may register workloads and set overrides from anywhere,
+// e.g. a scheduler running as a service account.
+func TokenPath() string { return filepath.Join(SystemDir(), "token") }
 
 // LoadSystem loads the system daemon's config.
 func LoadSystem() (Config, error) {

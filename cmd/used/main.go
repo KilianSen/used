@@ -325,7 +325,7 @@ func waitForDaemon(cfg config.Config) error {
 func cmdConfig(cfg config.Config, _ []string) error {
 	fmt.Println("#", config.Path())
 	fmt.Println("# socket:", cfg.SocketPath())
-	fmt.Println("# system daemon:", config.SystemPath(), "·", config.SystemSocket())
+	fmt.Println("# system daemon:", config.SystemPath(), "·", config.SystemSocket(), "· token", config.TokenPath())
 	fmt.Println()
 	return toml.NewEncoder(os.Stdout).Encode(cfg)
 }

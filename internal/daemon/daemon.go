@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
@@ -71,6 +72,7 @@ type Daemon struct {
 	machine MachineInfo
 	seq     atomic.Uint64
 
+	token     string               // system daemon: API token (see access.go)
 	spawnLast map[string]time.Time // Windows: when we last started an agent per session
 	spawnOff  bool
 
@@ -125,6 +127,12 @@ func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
 func (d *Daemon) Run(ctx context.Context) error {
 	ctx, d.stop = context.WithCancel(ctx)
 	defer d.stop()
+	if d.cfg.System {
+		var err error
+		if d.token, err = loadToken(); err != nil {
+			return fmt.Errorf("api token: %w", err)
+		}
+	}
 	ln, err := ipc.Listen(d.cfg.SocketPath(), d.cfg.System)
 	if err != nil {
 		return err

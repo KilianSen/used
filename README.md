@@ -25,6 +25,18 @@ sudo used install --system      # macOS / Linux
 used install --system           # Windows, from an elevated prompt
 ```
 
+The service starts a small `used agent` in every login session, which sees
+input, lock, fullscreen and audio there. Reading the state is open to every
+local user; registering workloads needs admin/root or the token in the
+system dir (`used config` prints it), unless you set
+`[workloads] allow_user_leases = true`. A scheduler that wakes the machine,
+runs a job with `used exec` and powers it off unless someone came by:
+
+```sh
+used exec --tag nightly -- ./job.sh
+used history --since "$WOKE_AT" --exit-code && shutdown -h now   # 0 = nobody used it
+```
+
 Update: `used update` (or `used update --check`). It fetches the latest
 release, verifies its checksum, swaps the binary and restarts the daemon if
 `used install` set it up. `--version v0.2.0` pins or rolls back.

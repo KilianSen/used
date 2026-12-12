@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"strings"
 
 	"github.com/KilianSen/used/internal/config"
 	"github.com/KilianSen/used/internal/ipc"
@@ -20,11 +21,15 @@ var errNoDaemon = errors.New("daemon not running (start it with `used daemon`)")
 
 // client talks to the daemon's local API: the system daemon if one runs,
 // else the user's own.
-type client struct{ http *http.Client }
+type client struct {
+	http  *http.Client
+	token string // the system daemon's API token, if this user can read it
+}
 
 func dial(cfg config.Config) *client {
 	paths := endpoints(cfg)
-	return &client{http: &http.Client{Transport: &http.Transport{
+	tok, _ := os.ReadFile(config.TokenPath()) // readable by root/admins only
+	return &client{token: strings.TrimSpace(string(tok)), http: &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			var err error
 			for _, p := range paths {
@@ -78,6 +83,9 @@ func (c *client) sendBody(method, path string, body io.Reader) (*http.Response, 
 	req, err := http.NewRequest(method, "http://used"+path, body)
 	if err != nil {
 		return nil, err
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
 	}
 	resp, err := c.http.Do(req)
 	if err != nil {

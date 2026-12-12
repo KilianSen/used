@@ -456,10 +456,23 @@ POST /v1/agent               session agent stream (NDJSON readings; system daemo
 GET  /metrics                Prometheus exposition (optional, can bind TCP)
 ```
 
-Access: socket mode `0660`, group `used`; on Windows, pipe ACL for
-Administrators + the interactive user. Workload registration additionally
-requires a token (`/etc/used/token`, admin-readable) so ordinary user
-processes cannot register leases — unless `workloads.allow_user_leases`.
+Access (system daemon; the per-user socket is `0600` and checks nothing).
+Every local user can connect (socket `0666`; pipe: SYSTEM + Administrators
+full, authenticated users read/write). The caller's PID, UID and admin
+status come from the OS per connection (`SO_PEERCRED`, `LOCAL_PEERCRED`,
+`GetNamedPipeClientProcessId` + process token), never from the request.
+
+| Endpoint                 | Allowed for |
+|--------------------------|-------------|
+| `GET` anything           | everyone |
+| `POST /v1/override`      | root/admin, token, or a process in a login session (on unix as that session's user) |
+| `POST/DELETE /v1/workloads` | root/admin, token; with `workloads.allow_user_leases` anyone, for their own PID only |
+| `POST /v1/agent`         | a process in a login session, for that session only (unix: as its user) |
+| `POST /v1/shutdown`      | nobody: use the service manager |
+
+The token (`<system dir>/token`, created at first start, readable by
+root/SYSTEM/Administrators only) is for schedulers running as service
+accounts: the CLI sends it as `Authorization: Bearer …` when it can read it.
 
 ### 6.7 CLI
 
@@ -537,6 +550,7 @@ tag  = "farm"
 
 [workloads]
 max_ttl = "24h"
+allow_user_leases = false          # system daemon: let any user register their own process
 
 [report]
 heartbeat = "60s"
@@ -719,9 +733,6 @@ Deviations from the sections above, for now:
   hides it; a GUI-subsystem launcher would remove that.
 - Webhook queue is in memory (subscriber buffer), not persisted. MQTT
   drops events while disconnected (retained topics recover).
-- System socket/pipe is open to all local users for every endpoint except
-  `shutdown` (phase C adds per-request access control).
-- No API token; the socket is `0600`.
 - Overrides are reported as `{"mode": …, "until": …}` rather than a string.
 
 Verified on macOS only (probes, audio, GPU, daemon, webhooks, MQTT incl.

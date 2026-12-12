@@ -1,7 +1,7 @@
 # Plan: daemon/agent split (milestone 3)
 
-Status: **Phase A implemented** (untested as an installed service; see
-"Verification" below). Phases B and C not started.
+Status: **Phases A, B and C implemented.** None of it has been tested as an
+installed service yet; see "Verification" at the end.
 
 Decisions (2026-12-12):
 - Q1: the Windows logon rule is configurable:
@@ -199,6 +199,47 @@ Not yet done (needs admin/root, or a Linux/macOS machine):
 - [ ] macOS: `sudo used install --system`; `HIDIdleTime` and console user
       from the LaunchDaemon.
 - [ ] End to end: WoL → `used exec` job → `used history --since <wake> --exit-code`.
+
+## Phases B and C: what was built
+
+- `internal/osession`: interactive sessions and PID → session (WTS,
+  logind, the macOS console user).
+- Peer identity per connection: PID, UID and admin status from the OS. On
+  Windows: `GetNamedPipeClientProcessId` via go-winio's `Fd()`, plus the
+  process token (elevated or SYSTEM).
+- `Engine`: one presence machine per agent session next to the system
+  probe's machine; the machine state is the highest (ties go to higher
+  confidence). Agents' readings are aged to the tick and filtered for
+  workloads. An agent machine only counts input after it connects (an
+  auto-logon session's idle counter starts at logon). Overrides reach agents
+  that connect later. A gap longer than 5 s between ticks (sleep) isn't
+  agent loss. `presence.sessions[]` with a salted `user_hash`.
+- `POST /v1/agent` (NDJSON readings, `{"bye":true}` on a clean exit).
+  `agent.lost` fires when a stream ends without `bye`, or goes 5 s without
+  a reading, while the session still exists.
+- `used agent`: probes its session and streams readings, reconnecting with
+  backoff. It exits after a minute without a system daemon; whatever
+  started it restarts it.
+- Starting agents: the Windows service (`WTSQueryUserToken` +
+  `CreateProcessAsUser`, no window, retried every 30 s per session); a
+  global systemd user unit on Linux; a LaunchAgent (Aqua) on macOS. The
+  installs start agents in sessions that are already open.
+- Access control and the token (DESIGN.md §6.6); `workloads.allow_user_leases`.
+
+Verified live on Windows (foreground daemon on a test pipe, not as a
+service): the agent's session was identified from the pipe PID; real input
+made the machine `active` through the agent while the system probe said
+`unused`; killing the agent produced `agent lost`. The token file's ACL was
+SYSTEM and Administrators only; a hold from a login session was allowed; an
+unprivileged `used exec` was refused with 403. The spawner turned itself off
+correctly when not running as LocalSystem.
+
+Still needs an installed service:
+- [ ] Windows: the service starts an agent in the console session and in
+      RDP sessions, and starts it again after the agent is killed.
+- [ ] Linux: `systemctl --global` agent in GNOME/KDE; peer UID check;
+      `GetSessionByPID`.
+- [ ] macOS: agent LaunchAgent in the console session; `LOCAL_PEERCRED`.
 
 ## Rough size
 
