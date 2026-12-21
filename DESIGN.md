@@ -7,9 +7,11 @@
 **is a human using this machine right now?** — and reports that, together with
 performance metrics, to whoever subscribes (webhooks, MQTT, local API, CLI).
 
-It **detects and reports only**. It never starts, pauses, throttles or kills
-anything. Whatever consumes its output (a k8s-like scheduler, a render farm,
-a home-automation hub) decides what to do.
+It **detects and reports**. It never starts, pauses, throttles or kills
+workloads. Whatever consumes its output (a k8s-like scheduler, a render farm,
+a home-automation hub) decides what to do. The one action it can take, only
+on request and only if the config allows it, is to return the machine to an
+earlier state: off or asleep (§6.9).
 
 ---
 
@@ -31,7 +33,8 @@ a home-automation hub) decides what to do.
 
 **Non-goals**
 
-- Acting on the state (scheduling, job control, power management).
+- Acting on the state by itself (scheduling, job control, power management).
+  Restore (§6.9) acts only when asked, and is off by default.
 - Capturing input content, screen content, window titles or URLs.
 - Fleet coordination. Every machine reports independently; aggregation is
   the receiver's job.
@@ -186,7 +189,7 @@ One binary, three ways to run it:
 │   ├─ sessions          one presence machine per connected agent               │
 │   ├─ workloads         leases + static rules (§4)                             │
 │   ├─ metrics           CPU, memory, GPU; user / workload split (§5)           │
-│   ├─ history           in-memory transition log (§6.8)                        │
+│   ├─ history           transition log, kept on disk (§6.8)                    │
 │   └─ outputs           local API, webhooks, MQTT, notifications               │
 │                                                                               │
 │  used agent             one per login session, runs as that user              │
@@ -369,9 +372,10 @@ DELETE /v1/workloads/{id}          → 204
 ```
 
 A lease covers the PID and its descendants. Leases always expire; an
-empty tag becomes `pid-<pid>`. Leases live in memory and end with the
-daemon. **Planned**: `PUT /v1/workloads/{id}/renew`, `cgroup` and
-`job_object` matches in a lease.
+empty tag becomes `pid-<pid>`. `PUT /v1/workloads/{id}` with a new `ttl`
+renews one. The system daemon keeps leases over a restart; a per-user
+daemon's end with it. **Planned**: `cgroup` and `job_object` matches in a
+lease.
 
 ### 4.3 Static rules
 
@@ -570,7 +574,9 @@ and the first line of `GET /v1/events` are payloads with `event: "status"`
 - `X-Used-Event`, `X-Used-Delivery` (event id, for idempotency); custom
   headers (e.g. a bearer token), values may be `env:` / `file:` references.
 - Retries a failing delivery with exponential backoff (1 s → 5 min, jitter)
-  until it succeeds; in order per endpoint. Events arriving meanwhile wait
+  until it succeeds; in order per endpoint. An event the endpoint rejects
+  as such (status 400, 413 or 422) is logged and dropped instead, so it
+  can't block those behind it. Events arriving meanwhile wait
   in a queue of 1024 per endpoint; when it is full the oldest heartbeat is
   dropped first (the next carries the same state), state changes and
   workload/override events are kept; `seq` shows any gap. The queue is in
@@ -749,7 +755,7 @@ dir for a per-user daemon — so they survive restarts, and answers for a
 window:
 
 ```json
-GET /v1/history?since=2h          (or an RFC 3339 time; empty = since daemon start)
+GET /v1/history?since=2h          (or an RFC 3339 time; empty = as far back as recorded)
 {
   "since": "…", "until": "…",
   "covered_from": "…",            // earliest time the log knows the state; null = nothing recorded
@@ -1136,7 +1142,7 @@ Done (v0.4.0):
 - `daemon`: 1 s tick, local API, NDJSON stream, signed webhooks with
   backoff, MQTT (retained state/status, last will, Home Assistant
   discovery), desktop notifications, `used tray`, sleep detection.
-- `history`: in-memory transition log, `GET /v1/history`, `used history
+- `history`: transition log kept on disk, `GET /v1/history`, `used history
   --exit-code`, `presence.last_used` in every payload.
 - System daemon and session agents (§3): `used daemon --system`, `used
   agent`, one presence machine per session, `presence.sessions[]` with
@@ -1157,14 +1163,14 @@ Not yet (planned):
 - Evidence: Windows audio (WASAPI), camera, Windows power requests, Linux
   fullscreen, foreground GPU, allow-listed apps; ext-idle-notify on
   wlroots/KDE; macOS remote-desktop detection; display sleep.
-- Workloads: `PUT /v1/workloads/{id}/renew`, cgroup/Job Object tracking
+- Workloads: cgroup/Job Object tracking
   for `used exec`, lease matches by cgroup or `job_object`, `publisher` /
   `parent` / `job_object` rules.
 - Metrics: disk, network, thermals, power, memory pressure, a separate
   `metrics.interval` and window aggregates; per-PID GPU on AMD/Intel Linux
   (fdinfo).
-- Outputs: persistent webhook queue, mTLS, Prometheus `/metrics` (and TCP),
-  payload JSON Schema, persistent history.
+- Outputs: persistent webhook queue, mTLS, Prometheus `/metrics`,
+  payload JSON Schema.
 - CLI: `used config check`, `used install --tray`.
 - Release: code signing and notarization, package managers.
 

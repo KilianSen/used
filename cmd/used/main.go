@@ -152,7 +152,7 @@ func cmdWatch(cfg config.Config, args []string) error {
 
 func cmdHistory(cfg config.Config, args []string) error {
 	fs := flags("history")
-	since := fs.String("since", "", "window start: a duration (2h) or RFC 3339 time; default: since the daemon started")
+	since := fs.String("since", "", "window start: a duration (2h) or RFC 3339 time; default: as far back as recorded")
 	asJSON := fs.Bool("json", false, "print JSON")
 	code := fs.Bool("exit-code", false, "exit 0 if nobody used the machine, 3 if someone did, 4 if the history doesn't cover the window")
 	_ = fs.Parse(args)

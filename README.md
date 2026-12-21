@@ -3,7 +3,7 @@
 Is anyone using this machine? `used` watches for real (hardware) input and a
 few signs of passive use — a fullscreen game, a video, a call — and reports
 `active`, `present` or `unused`, plus load metrics, over webhooks, MQTT and a
-local API. It never acts on the state; your scheduler does.
+local API. It never acts on the state by itself; your scheduler does.
 
 Scheduled work can't fool it: only physical input moves a machine out of
 `unused`, and processes started through `used exec` (or registered via the
