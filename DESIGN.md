@@ -288,11 +288,17 @@ process can see on its own (`internal/sense/system_*.go`):
 
 ### 3.3 Sleep
 
-The daemon ticks every second. A gap of more than 30 s between ticks means
-the machine slept (or the daemon was frozen): the history records `unused`
-(reason `suspended`) from the last tick before the gap, all machines are
-latched again, so after waking only new input counts, and agents are given
-time to send a fresh reading rather than being reported lost.
+The daemon ticks every second and compares the OS's clocks with and without
+time asleep (`internal/power`). When they drift apart by 2 s or more the
+machine slept: the history records `asleep` from the last tick until the
+wake, all machines are latched again, so after waking only new input counts,
+and agents are given time to send a fresh reading rather than being reported
+lost. A gap of more than 30 s between ticks without that proof (a frozen
+daemon) is handled the same way but recorded as `unused`.
+
+Windows also logs what it came back from (Kernel-Boot event 27). About 10 s
+after waking, the entry is corrected to `off` (a shutdown with Fast Startup)
+or `hibernated`. Linux and macOS hibernation shows as `asleep`.
 
 ### 3.4 IPC
 
@@ -726,11 +732,21 @@ GET /v1/history?since=2h          (or an RFC 3339 time; empty = since daemon sta
 - Restarts: the daemon notes once a minute that it's alive. On start, an
   absence of up to 2 minutes (`used update`) is bridged; a longer one (a
   crash, a stopped service) is recorded as state `unknown` (reason
-  `daemon_stopped`) until the daemon is back. A machine that was off
-  between two wakes doesn't affect a window starting after the wake.
-- Sleep is recorded as `unused` (reason `suspended`, §3.3). If the wall
-  clock steps back, a transition is moved up to the previous one's time, so
-  the log stays ordered.
+  `daemon_stopped`) until the daemon is back.
+- Powered off: if the machine booted since, the time from the daemon's end to
+  the boot is recorded as `off` (reason `powered_off`). Nobody used it then,
+  so the window stays complete, and `since` may be the time the wake packet
+  was sent. This needs evidence that the daemon ended with the machine: the
+  service manager said so (Windows, systemd), the login records show a
+  shutdown within 2 minutes (macOS), or the system daemon ended without a
+  word (power loss, crash). Otherwise, or if the daemon came up more than
+  2 minutes after the boot, the unwatched time is `unknown`.
+- Sleep is recorded as `asleep` or `hibernated` (reason `suspended` or
+  `hibernated`, §3.3), also when the machine was unused before. `off`,
+  `asleep`, `hibernated` and `unknown` exist only in the history, as
+  `state_at_since` and in `transitions`; `presence.state` never has them.
+- If the wall clock steps back, a transition is moved up to the previous
+  one's time, so the log stays ordered.
 - `used history --exit-code` is meant for shutdown scripts: 0 nobody used
   it, 3 used, 4 unknown (not complete and not used), 1 daemon not running.
   Anything but 0 means "don't power off".
@@ -925,7 +941,8 @@ internal/bus/             event fan-out to sinks and API streams
 internal/config/          TOML schema, presets, validation, user/system paths, machine ID
 internal/daemon/          engine (probe → workload filter → presence, per session),
                           daemon loop, HTTP API, access control, agent endpoint, Windows agent spawner
-internal/history/         in-memory transition log and "used since T?" query
+internal/history/         transition log and "used since T?" query
+internal/power/           time asleep, boot time, shutdown and wake detection
 internal/install/         per-user autostart and system service per OS (systemd, launchd, SCM)
 internal/ipc/             unix socket / named pipe, peer and server identity
 internal/macos/           purego bindings for CoreFoundation and friends

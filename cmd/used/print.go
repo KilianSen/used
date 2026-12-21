@@ -31,6 +31,9 @@ func bold(s string) string { return paint("1", s) }
 
 func badge(s presence.State) string {
 	color := map[presence.State]string{presence.Active: "32", presence.Present: "33", presence.Unused: "34"}[s]
+	if color == "" {
+		color = "90" // off, asleep, unknown
+	}
 	return paint(color+";1", "● "+string(s))
 }
 
@@ -116,6 +119,8 @@ func printHistory(r history.Report) {
 	switch {
 	case r.CoveredFrom == nil:
 		row("coverage", paint("33", "⚠ nothing recorded yet"))
+	case !r.Complete && !r.CoveredFrom.After(r.Since):
+		row("coverage", paint("33", "⚠ incomplete: the daemon wasn't running for part of this time"))
 	case !r.Complete:
 		row("coverage", paint("33", "⚠ history starts "+r.CoveredFrom.Local().Format("Jan 2 15:04:05")+" (daemon start); earlier use is unknown"))
 	default:

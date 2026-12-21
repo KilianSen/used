@@ -24,6 +24,7 @@ import (
 	"github.com/KilianSen/used/internal/metrics"
 	"github.com/KilianSen/used/internal/mqtt"
 	"github.com/KilianSen/used/internal/notify"
+	"github.com/KilianSen/used/internal/power"
 	"github.com/KilianSen/used/internal/presence"
 	"github.com/KilianSen/used/internal/sense"
 	"github.com/KilianSen/used/internal/sysdir"
@@ -102,7 +103,8 @@ func openHistory(cfg config.Config, log *slog.Logger) *history.Log {
 		}
 	}
 	if path != "" {
-		l, err := history.Open(path, history.DefaultMax, time.Now(), write)
+		l, err := history.Open(history.Options{Path: path, Max: history.DefaultMax, Now: time.Now(), Write: write,
+			Boot: power.BootTime(), CrashIsOff: cfg.System, WentDownAt: power.WentDownAt})
 		if err == nil {
 			return l
 		}
@@ -233,7 +235,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	agents := time.NewTicker(5 * time.Second)
 	alive := time.NewTicker(time.Minute)
 	defer alive.Stop()
-	defer func() { d.hist.Alive(time.Now()); d.hist.Close() }()
+	defer func() { d.hist.Stopped(time.Now(), power.ShuttingDown(ctx)); d.hist.Close() }()
 	d.hist.Alive(time.Now())
 	started := time.Now()
 	defer tick.Stop()
@@ -275,8 +277,21 @@ func (d *Daemon) step() {
 	for _, s := range snap.Lost {
 		d.agentLost(s, "stopped reporting")
 	}
-	if !snap.SuspendedAt.IsZero() {
+	switch {
+	case snap.Asleep:
 		d.log.Info("machine slept", "from", snap.SuspendedAt.Format(time.RFC3339), "state", snap.SuspendedFrom)
+		d.hist.Slept(snap.SuspendedAt, snap.ResumedAt, snap.SuspendedFrom)
+		// Windows logs what kind of sleep it was, slightly after waking.
+		time.AfterFunc(10*time.Second, func() {
+			switch power.WokeFrom(snap.SuspendedAt) {
+			case power.FastStartup:
+				d.hist.AmendSleep(snap.SuspendedAt, history.Off, "powered_off")
+			case power.Hibernated:
+				d.hist.AmendSleep(snap.SuspendedAt, history.Hibernated, "hibernated")
+			}
+		})
+	case !snap.SuspendedAt.IsZero():
+		d.log.Info("daemon was frozen", "from", snap.SuspendedAt.Format(time.RFC3339), "state", snap.SuspendedFrom)
 		d.hist.Record(history.Transition{At: snap.SuspendedAt, From: snap.SuspendedFrom, To: presence.Unused, Reasons: []string{"suspended"}})
 	}
 	if snap.Changed {

@@ -50,7 +50,8 @@ used history --since "$WOKE_AT" --exit-code && shutdown -h now   # 0 = nobody us
 
 `--exit-code` exits 0 only if the daemon's history covers the whole window
 and nobody was active or present; 3 means used, 4 unknown (e.g. the daemon
-restarted in between), 1 no daemon.
+was stopped for a while), 1 no daemon. Time the machine was off or asleep
+counts as not used, so `--since` can also be the time you sent the wake packet.
 
 Update: `used update` (or `used update --check`). It fetches the latest
 release, verifies its checksum, swaps the binary (the system one for a
