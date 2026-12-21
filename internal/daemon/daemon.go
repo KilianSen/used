@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -24,6 +25,8 @@ import (
 	"github.com/KilianSen/used/internal/metrics"
 	"github.com/KilianSen/used/internal/mqtt"
 	"github.com/KilianSen/used/internal/notify"
+	"github.com/KilianSen/used/internal/osession"
+	"github.com/KilianSen/used/internal/power"
 	"github.com/KilianSen/used/internal/presence"
 	"github.com/KilianSen/used/internal/sense"
 	"github.com/KilianSen/used/internal/sysdir"
@@ -46,6 +49,7 @@ type Event struct {
 	Metrics   *metrics.Sample  `json:"metrics,omitempty"`
 	Lease     *workload.Lease  `json:"lease,omitempty"`   // workload.started / workload.ended
 	Session   *SessionRef      `json:"session,omitempty"` // agent.lost
+	Restore   *RestoreStatus   `json:"restore,omitempty"` // restore.*
 }
 
 // SessionRef names a login session in an event.
@@ -76,9 +80,21 @@ type Daemon struct {
 
 	token      string // system daemon: API token (see access.go)
 	agentsMu   sync.Mutex
-	agentConns map[*agentConn]bool  // connected agents (system daemon)
-	spawnLast  map[string]time.Time // Windows: when we last started an agent per session
-	spawnOff   bool
+	agentConns map[*agentConn]bool // connected agents (system daemon)
+	spawn      spawner
+
+	// Restore (restore.go). Only New sets powerDo: a test can't shut the
+	// machine down by accident.
+	restoreMu  sync.Mutex
+	restore    RestoreStatus
+	blindSince time.Time // a session has been without an agent since
+	blindAt    time.Time // last time that had lasted longer than blindMax
+	sessions   func() []osession.Info
+	powerCan   func(power.Action) error
+	powerDo    func(a power.Action, force bool, reason string) error
+
+	stepMu    sync.Mutex // one tick at a time: the main loop and API handlers
+	ignoredAt time.Time  // ignored input last recorded
 
 	mu   sync.RWMutex
 	last Snapshot
@@ -102,7 +118,8 @@ func openHistory(cfg config.Config, log *slog.Logger) *history.Log {
 		}
 	}
 	if path != "" {
-		l, err := history.Open(path, history.DefaultMax, time.Now(), write)
+		l, err := history.Open(history.Options{Path: path, Max: history.DefaultMax, Now: time.Now(), Write: write,
+			Boot: power.BootTime(), CrashIsOff: cfg.System, WentDownAt: power.WentDownAt, RanAfter: power.RanAfter})
 		if err == nil {
 			return l
 		}
@@ -158,10 +175,21 @@ func New(cfg config.Config, log *slog.Logger) (*Daemon, error) {
 	if err != nil {
 		return nil, err
 	}
+	if cfg.System {
+		path := filepath.Join(config.SystemDir(), "workloads.json")
+		b, err := os.ReadFile(path)
+		if err == nil || errors.Is(err, os.ErrNotExist) {
+			err = reg.Persist(b, func(b []byte) error { return sysdir.WritePrivate(path, b) })
+		}
+		if err != nil {
+			log.Warn("workloads from before the restart are lost", "err", err)
+		}
+	}
 	host, _ := os.Hostname()
 	return &Daemon{
 		cfg: cfg, log: log, engine: engine, reg: reg,
 		metrics: metrics.NewCollector(cfg.Report.Absolute), bus: bus.New(), hist: openHistory(cfg, log),
+		sessions: osession.List, powerCan: power.Can, powerDo: power.Do,
 		machine: MachineInfo{ID: cfg.MachineID(), Hostname: host, OS: runtime.GOOS, Arch: runtime.GOARCH, Labels: cfg.Report.Labels},
 	}, nil
 }
@@ -223,6 +251,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		wg.Go(func() { s.Run(ctx, ch) })
 	}
 
+	if len(d.cfg.API.Listen) > 0 && !d.cfg.System {
+		d.log.Warn("api.listen needs the system daemon (`used install --system`); ignored")
+	} else {
+		for _, addr := range d.cfg.API.Listen {
+			wg.Go(func() { d.serveRemote(ctx, addr) })
+		}
+	}
+
 	d.log.Info("used is watching", "socket", d.cfg.SocketPath(), "system", d.cfg.System, "sinks", len(sinks), "preset", d.cfg.Presence.Preset)
 	d.sample()
 	d.step()
@@ -233,7 +269,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 	agents := time.NewTicker(5 * time.Second)
 	alive := time.NewTicker(time.Minute)
 	defer alive.Stop()
-	defer func() { d.hist.Alive(time.Now()); d.hist.Close() }()
+	defer func() { d.hist.Stopped(time.Now(), power.ShuttingDown(ctx)); d.hist.Close() }()
 	d.hist.Alive(time.Now())
 	started := time.Now()
 	defer tick.Stop()
@@ -251,12 +287,14 @@ func (d *Daemon) Run(ctx context.Context) error {
 		case <-agents.C:
 			if d.cfg.System {
 				d.spawnAgents()
+				d.watchBlind(time.Now())
 			} else if time.Since(started) > 30*time.Second && SystemRunning() {
 				d.log.Info("the system daemon is running now; this per-user daemon exits")
 				return nil
 			}
 		case <-tick.C:
 			d.step()
+			d.stepRestore(time.Now())
 		case <-beat.C:
 			d.sample()
 			d.publish("heartbeat", nil)
@@ -264,7 +302,13 @@ func (d *Daemon) Run(ctx context.Context) error {
 	}
 }
 
+// ignoredEvery: ignored input goes on for as long as someone works
+// remotely; the history needs only to know that it happened.
+const ignoredEvery = time.Hour
+
 func (d *Daemon) step() {
+	d.stepMu.Lock()
+	defer d.stepMu.Unlock()
 	snap := d.engine.Tick()
 	d.mu.Lock()
 	d.last = snap
@@ -276,7 +320,26 @@ func (d *Daemon) step() {
 		d.agentLost(s, "stopped reporting")
 	}
 	if !snap.SuspendedAt.IsZero() {
+		// Whoever or whatever woke it, the request was from before.
+		d.cancelRestore("it slept in between")
+		d.ignoredAt = time.Time{}
+	}
+	switch {
+	case snap.Asleep:
 		d.log.Info("machine slept", "from", snap.SuspendedAt.Format(time.RFC3339), "state", snap.SuspendedFrom)
+		d.hist.Slept(snap.SuspendedAt, snap.ResumedAt, snap.SuspendedFrom)
+		// Windows logs what kind of sleep it was, slightly after waking.
+		time.AfterFunc(10*time.Second, func() {
+			switch power.WokeFrom(snap.SuspendedAt) {
+			case power.FastStartup:
+				d.hist.AmendSleep(snap.SuspendedAt, history.Off, "powered_off")
+			case power.Hibernated:
+				d.hist.AmendSleep(snap.SuspendedAt, history.Hibernated, "hibernated")
+			case power.Suspended: // as recorded
+			}
+		})
+	case !snap.SuspendedAt.IsZero():
+		d.log.Info("daemon was frozen", "from", snap.SuspendedAt.Format(time.RFC3339), "state", snap.SuspendedFrom)
 		d.hist.Record(history.Transition{At: snap.SuspendedAt, From: snap.SuspendedFrom, To: presence.Unused, Reasons: []string{"suspended"}})
 	}
 	if snap.Changed {
@@ -284,6 +347,10 @@ func (d *Daemon) step() {
 		d.hist.Record(history.Transition{At: s.Since, From: s.Previous, To: s.State, Reasons: s.Reasons})
 		d.log.Info("state changed", "from", s.Previous, "to", s.State, "reasons", strings.Join(s.Reasons, ","))
 		d.publish("state.changed", nil)
+	}
+	if in := snap.Status.IgnoredInput; snap.Status.State == presence.Unused && in.Sub(d.ignoredAt) > ignoredEvery {
+		d.hist.Ignored(in)
+		d.ignoredAt = in
 	}
 }
 
@@ -317,14 +384,25 @@ func (d *Daemon) publish(kind string, lease *workload.Lease) {
 	d.publishEv(kind, lease, nil)
 }
 
+func (d *Daemon) publishRestore(kind string) {
+	st := d.restoreStatus()
+	ev := d.event(kind, nil)
+	ev.Restore = &st
+	d.send(ev)
+}
+
 func (d *Daemon) publishEv(kind string, lease *workload.Lease, session *SessionRef) {
 	ev := d.event(kind, lease)
 	ev.Session = session
+	d.send(ev)
+}
+
+func (d *Daemon) send(ev Event) {
 	ev.Seq = d.seq.Add(1)
 	body, err := json.Marshal(ev)
 	if err != nil {
 		d.log.Error("encode event", "err", err)
 		return
 	}
-	d.bus.Publish(bus.Msg{Type: kind, ID: ev.ID, Body: body})
+	d.bus.Publish(bus.Msg{Type: ev.Event, ID: ev.ID, Body: body})
 }

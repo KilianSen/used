@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/KilianSen/used/internal/osession"
+	"github.com/KilianSen/used/internal/power"
 	"github.com/KilianSen/used/internal/presence"
 	"github.com/KilianSen/used/internal/sense"
 	"github.com/KilianSen/used/internal/workload"
@@ -20,8 +21,12 @@ import (
 const agentStale = 5 * time.Second
 
 // suspendGap: a gap this long between ticks (which run every second) means
-// the machine was asleep or the daemon frozen.
+// the machine was asleep or the daemon frozen. It only backs up the OS's own
+// count of time asleep: Go's clock stops during sleep on Linux and macOS.
 const suspendGap = 30 * time.Second
+
+// minSleep is the shortest sleep worth recording.
+const minSleep = 2 * time.Second
 
 // Filtered is evidence dropped because a workload caused it.
 type Filtered struct {
@@ -36,10 +41,13 @@ type Snapshot struct {
 	Ended    []workload.Lease `json:"-"`
 	Lost     []osession.Info  `json:"-"` // agents that went silent this tick
 	Changed  bool             `json:"-"`
-	// Suspended: the machine slept from SuspendedAt until this tick, while in
-	// state SuspendedFrom (not unused). Nobody used it meanwhile.
+	// Suspended: nothing ran from SuspendedAt until ResumedAt (this tick);
+	// the state before was SuspendedFrom. Nobody used the machine meanwhile.
+	// Asleep: the OS confirms it slept; otherwise only a gap was seen.
 	SuspendedAt   time.Time      `json:"-"`
+	ResumedAt     time.Time      `json:"-"`
 	SuspendedFrom presence.State `json:"-"`
+	Asleep        bool           `json:"-"`
 }
 
 // Engine is the probe → filter → state machine pipeline. The daemon ticks it
@@ -62,6 +70,9 @@ type Engine struct {
 	cur      presence.Status
 	lastTick time.Time
 	clock    func() time.Time
+
+	slept     func() time.Duration // total time asleep since boot
+	lastSlept time.Duration
 }
 
 type agent struct {
@@ -89,7 +100,8 @@ type overrideReq struct {
 }
 
 func NewEngine(p sense.Probe, m *presence.Machine, reg *workload.Registry, appNames bool) *Engine {
-	return &Engine{probe: p, base: m, reg: reg, appNames: appNames, agents: map[string]*agent{}, clock: time.Now}
+	return &Engine{probe: p, base: m, reg: reg, appNames: appNames, agents: map[string]*agent{},
+		clock: time.Now, slept: power.Slept}
 }
 
 // WithAgents lets the engine accept session agents, whose machines use cfg.
@@ -111,12 +123,17 @@ func (e *Engine) Tick() Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	now := r.At
-	if !e.lastTick.IsZero() && now.Sub(e.lastTick) > suspendGap {
+	slept := e.slept()
+	asleep := slept-e.lastSlept >= minSleep
+	e.lastSlept = slept
+	if !e.lastTick.IsZero() && (asleep || now.Sub(e.lastTick) > suspendGap) {
 		// We slept. Nobody used the machine meanwhile; on waking only input
 		// from now on counts, and the agents' last readings are from before
 		// (they slept too: not lost, just waiting for a fresh reading).
+		if e.cur.State != "" && (asleep || e.cur.State != presence.Unused) {
+			snap.SuspendedAt, snap.ResumedAt, snap.SuspendedFrom, snap.Asleep = e.lastTick, now, e.cur.State, asleep
+		}
 		if e.cur.State != "" && e.cur.State != presence.Unused {
-			snap.SuspendedAt, snap.SuspendedFrom = e.lastTick, e.cur.State
 			e.cur.Previous, e.cur.State, e.cur.Since = e.cur.State, presence.Unused, e.lastTick
 		}
 		e.base.LatchAfter(now)
@@ -129,7 +146,7 @@ func (e *Engine) Tick() Snapshot {
 
 	base, _ := e.base.Update(r)
 	best := base
-	lastUsed := base.LastUsed
+	lastUsed, ignored := base.LastUsed, base.IgnoredInput
 	var sessions []presence.SessionStatus
 	var trace []string
 	ids := make([]string, 0, len(e.agents))
@@ -161,13 +178,16 @@ func (e *Engine) Tick() Snapshot {
 			presence.Rank(st.State) == presence.Rank(best.State) && st.Confidence > best.Confidence {
 			best = st
 		}
+		if st.IgnoredInput.After(ignored) {
+			ignored = st.IgnoredInput
+		}
 		if st.LastUsed != nil && (lastUsed == nil || st.LastUsed.After(*lastUsed)) {
 			lastUsed = st.LastUsed
 		}
 	}
 
 	merged := best
-	merged.LastUsed, merged.Sessions = lastUsed, sessions
+	merged.LastUsed, merged.Sessions, merged.IgnoredInput = lastUsed, sessions, ignored
 	if len(ids) > 0 {
 		merged.Trace = append(slices.Clone(best.Trace),
 			append([]string{fmt.Sprintf("system probe: %s %v", base.State, base.Reasons)}, trace...)...)

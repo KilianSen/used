@@ -125,8 +125,8 @@ func parseEngine(name string) (pid int, luid, eng string) {
 		pid, _ = strconv.Atoi(rest[:max(0, strings.IndexByte(rest, '_'))])
 	}
 	luid = luidOf(name)
-	if i := strings.Index(name, "engtype_"); i >= 0 {
-		eng = name[i+len("engtype_"):]
+	if _, after, ok := strings.Cut(name, "engtype_"); ok {
+		eng = after
 	}
 	return pid, luid, eng
 }

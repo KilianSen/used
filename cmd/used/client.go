@@ -4,15 +4,20 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
+	"time"
 
+	"github.com/KilianSen/used/internal/apitls"
 	"github.com/KilianSen/used/internal/config"
 	"github.com/KilianSen/used/internal/ipc"
 )
@@ -21,11 +26,16 @@ var errNoDaemon = errors.New("daemon not running (start it with `used daemon`)")
 
 // client talks to the daemon's local API: the system daemon if one runs,
 // else the user's own. Each endpoint is checked for who serves it (ipc), and
-// the API token only ever goes to the system daemon.
-type client struct{ targets []target }
+// the API token only ever goes to the system daemon. With $USED_API it talks
+// to that TCP endpoint instead, and only to that.
+type client struct {
+	targets []target
+	err     error // $USED_API is unusable: every request fails with this
+}
 
 type target struct {
 	http  *http.Client
+	base  string // scheme and host; a placeholder for sockets
 	token string
 }
 
@@ -36,7 +46,7 @@ func (e dialErr) Error() string { return e.err.Error() }
 func (e dialErr) Unwrap() error { return e.err }
 
 func newTarget(path string, dialer func(context.Context, string) (net.Conn, error), token string) target {
-	return target{token: token, http: &http.Client{Transport: &http.Transport{
+	return target{base: "http://used", token: token, http: &http.Client{Transport: &http.Transport{
 		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			c, err := dialer(ctx, path)
 			if err != nil {
@@ -47,17 +57,75 @@ func newTarget(path string, dialer func(context.Context, string) (net.Conn, erro
 	}}}
 }
 
+// remoteAPI: the CLI is pointed at a TCP endpoint.
+func remoteAPI() bool { return os.Getenv("USED_API") != "" }
+
 func dial(cfg config.Config) *client {
+	// cfg.System asks for this machine's system daemon (the session agent).
+	if api := os.Getenv("USED_API"); api != "" && !cfg.System {
+		t, err := remoteTarget(api, os.Getenv("USED_TOKEN"), os.Getenv("USED_FINGERPRINT"))
+		if err != nil {
+			return &client{err: fmt.Errorf("USED_API: %w", err)}
+		}
+		return &client{targets: []target{t}}
+	}
+	return dialLocal(cfg)
+}
+
+// remoteTarget is the TCP endpoint of a system daemon, on this machine or
+// another. Only that daemon may see the token: no redirects, no proxy, and
+// plain http only where it doesn't leave the machine.
+func remoteTarget(api, token, fingerprint string) (target, error) {
+	u, err := url.Parse(api)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || strings.Trim(u.Path, "/") != "" || u.RawQuery != "" || u.Fragment != "" {
+		return target{}, errors.New("want http://host:port or https://host:port")
+	}
+	tr := &http.Transport{
+		DialContext:         (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+		TLSHandshakeTimeout: 10 * time.Second,
+	}
+	fingerprint = strings.ReplaceAll(strings.TrimSpace(fingerprint), ":", "")
+	switch {
+	case u.Scheme == "http" && fingerprint != "":
+		return target{}, errors.New("USED_FINGERPRINT needs https")
+	case u.Scheme == "http" && !staysLocal(u.Hostname()):
+		return target{}, fmt.Errorf("plain http would send the token to %s unencrypted: use https", u.Hostname())
+	case fingerprint != "":
+		if b, err := hex.DecodeString(fingerprint); err != nil || len(b) != sha256.Size {
+			return target{}, errors.New("USED_FINGERPRINT must be a SHA-256 in hex (64 digits)")
+		}
+		tr.TLSClientConfig = apitls.ClientConfig(fingerprint)
+	}
+	return target{
+		base:  u.Scheme + "://" + u.Host,
+		token: strings.TrimSpace(token),
+		http: &http.Client{
+			Transport:     tr,
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}, nil
+}
+
+// staysLocal: loopback, or the name containers have for their own host.
+func staysLocal(host string) bool {
+	host = strings.ToLower(host)
+	ip := net.ParseIP(host)
+	return host == "localhost" || host == "host.docker.internal" || ip != nil && ip.IsLoopback()
+}
+
+// dialLocal ignores $USED_API: for what is about this machine's own daemon.
+func dialLocal(cfg config.Config) *client {
 	switch {
 	case cfg.System:
 		tok, _ := os.ReadFile(config.TokenPath()) // readable by root/admins only
-		return &client{[]target{newTarget(cfg.SocketPath(), ipc.DialSystem, strings.TrimSpace(string(tok)))}}
+		return &client{targets: []target{newTarget(cfg.SocketPath(), ipc.DialSystem, strings.TrimSpace(string(tok)))}}
 	case cfg.Socket != "" || os.Getenv("USED_SOCKET") != "":
-		return &client{[]target{newTarget(cfg.SocketPath(), ipc.DialUser, "")}}
+		return &client{targets: []target{newTarget(cfg.SocketPath(), ipc.DialUser, "")}}
 	}
 	sys := cfg
 	sys.System = true
-	return &client{append(dial(sys).targets, newTarget(cfg.SocketPath(), ipc.DialUser, ""))}
+	return &client{targets: append(dialLocal(sys).targets, newTarget(cfg.SocketPath(), ipc.DialUser, ""))}
 }
 
 func (c *client) get(path string, out any) error        { return c.do("GET", path, nil, out) }
@@ -103,6 +171,9 @@ func (c *client) send(method, path string, body any) (*http.Response, error) {
 // sendBody sends body as is; an io.Pipe streams it (to one endpoint only:
 // a stream can't be replayed to the next).
 func (c *client) sendBody(method, path string, body io.Reader, header ...string) (*http.Response, error) {
+	if c.err != nil {
+		return nil, c.err
+	}
 	var buf []byte
 	if body != nil && len(c.targets) > 1 {
 		var err error
@@ -117,7 +188,7 @@ func (c *client) sendBody(method, path string, body io.Reader, header ...string)
 		if buf != nil {
 			b = bytes.NewReader(buf)
 		}
-		req, err := http.NewRequest(method, "http://used"+path, b)
+		req, err := http.NewRequestWithContext(context.Background(), method, t.base+path, b)
 		if err != nil {
 			return nil, err
 		}
@@ -128,8 +199,7 @@ func (c *client) sendBody(method, path string, body io.Reader, header ...string)
 			req.Header.Set(header[i], header[i+1])
 		}
 		resp, err = t.http.Do(req)
-		var de dialErr
-		if errors.As(err, &de) {
+		if de, ok := errors.AsType[dialErr](err); ok {
 			if !isNotRunning(de.err) {
 				refused = de.err // an endpoint we didn't trust
 			}
@@ -142,7 +212,7 @@ func (c *client) sendBody(method, path string, body io.Reader, header ...string)
 	}
 	if resp == nil {
 		if refused != nil {
-			return nil, fmt.Errorf("%w (%v)", errNoDaemon, refused)
+			return nil, fmt.Errorf("%w (%w)", errNoDaemon, refused)
 		}
 		return nil, errNoDaemon
 	}

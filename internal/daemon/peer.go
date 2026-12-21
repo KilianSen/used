@@ -21,6 +21,9 @@ type conn struct {
 	peer      Peer
 	session   osession.Info
 	inSession bool
+	remote    bool        // over TCP: no peer, but a token
+	token     string      // its name
+	valid     func() bool // it still is (not revoked)
 }
 
 func withPeer(ctx context.Context, c net.Conn) context.Context {

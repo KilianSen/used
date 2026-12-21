@@ -7,6 +7,7 @@ import (
 	"archive/zip"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -45,7 +46,7 @@ func Repo() string {
 
 // Latest returns the newest release tag, e.g. "v0.2.0".
 func Latest(repo string) (string, error) {
-	resp, err := client.Get("https://github.com/" + repo + "/releases/latest")
+	resp, err := fetch("https://github.com/" + repo + "/releases/latest")
 	if err != nil {
 		return "", err
 	}
@@ -113,8 +114,16 @@ func Download(repo, tag string) ([]byte, error) {
 	return fromTarGz(archive, "used")
 }
 
+func fetch(url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, url, nil)
+	if err != nil {
+		return nil, err
+	}
+	return client.Do(req) // client has a timeout
+}
+
 func get(url string) ([]byte, error) {
-	resp, err := client.Get(url)
+	resp, err := fetch(url)
 	if err != nil {
 		return nil, err
 	}

@@ -36,6 +36,7 @@ func newTestEngine(t *testing.T) (*Engine, *time.Time) {
 	probe := &fakeProbe{now: &now, r: sense.Reading{Source: sense.SourceNone}}
 	e := NewEngine(probe, m, reg, false).WithAgents(pcfg, func(u string) string { return "h:" + u })
 	e.clock = func() time.Time { return now }
+	e.slept = func() time.Duration { return 0 }
 	return e, &now
 }
 
@@ -137,6 +138,33 @@ func TestEngineSuspend(t *testing.T) {
 	*now = now.Add(time.Second)
 	if s := e.Tick(); s.Status.State != presence.Active {
 		t.Fatalf("input after wake: %s", s.Status.State)
+	}
+}
+
+// On Linux and macOS Go's clock stands still during sleep: only the OS's
+// count of time asleep shows it.
+func TestEngineSleepWithoutGap(t *testing.T) {
+	e, now := newTestEngine(t)
+	var slept time.Duration
+	e.slept = func() time.Duration { return slept }
+	gen, _ := e.AgentConnect(osession.Info{ID: "1"})
+	*now = now.Add(500 * time.Millisecond)
+	e.AgentReading("1", gen, sense.Reading{Source: sense.SourceHID})
+	*now = now.Add(time.Second)
+	if s := e.Tick(); s.Status.State != presence.Active || !s.SuspendedAt.IsZero() {
+		t.Fatalf("before sleep: %+v", s)
+	}
+	for _, from := range []presence.State{presence.Active, presence.Unused} {
+		slept += 8 * time.Hour
+		*now = now.Add(time.Second)
+		s := e.Tick()
+		if !s.Asleep || s.SuspendedFrom != from || !s.ResumedAt.Equal(*now) || s.Status.State != presence.Unused {
+			t.Fatalf("sleep while %s: %+v", from, s)
+		}
+	}
+	*now = now.Add(time.Second)
+	if s := e.Tick(); s.Asleep || !s.SuspendedAt.IsZero() {
+		t.Fatalf("awake, but sleep reported: %+v", s)
 	}
 }
 

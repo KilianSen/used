@@ -17,10 +17,6 @@ type gpuReader interface {
 	read() (gpus []GPU, perPID map[int]float64)
 }
 
-type noGPU struct{}
-
-func (noGPU) read() ([]GPU, map[int]float64) { return nil, nil }
-
 // meanUtil is the machine-wide GPU load: average over adapters.
 func meanUtil(gpus []GPU) float64 {
 	if len(gpus) == 0 {

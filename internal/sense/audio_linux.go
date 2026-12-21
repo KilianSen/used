@@ -3,6 +3,7 @@
 package sense
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os/exec"
@@ -19,6 +20,13 @@ type pulse struct {
 	disabled bool
 }
 
+// pactl has a time limit: a sound server that hangs must not stop detection.
+func pactl(list string) ([]byte, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return exec.CommandContext(ctx, "pactl", "-f", "json", "list", list).Output()
+}
+
 func (a *pulse) evidence() []Evidence {
 	if a.disabled || time.Since(a.at) < 3*time.Second {
 		return a.cached
@@ -28,7 +36,7 @@ func (a *pulse) evidence() []Evidence {
 		{"sink-inputs", KindAudio, ""},
 		{"source-outputs", KindCamera, "microphone"},
 	} {
-		out, err := exec.Command("pactl", "-f", "json", "list", src.list).Output()
+		out, err := pactl(src.list)
 		if errors.Is(err, exec.ErrNotFound) {
 			a.disabled = true
 			return nil

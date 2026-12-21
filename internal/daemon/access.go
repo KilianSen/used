@@ -24,6 +24,8 @@ import (
 //   - for workloads: workloads.allow_user_leases, and then only for the
 //     caller's own process.
 //
+// Over TCP (remote.go) none of this applies: named tokens with scopes do.
+//
 // The per-user daemon's socket is private to its user, so it checks nothing.
 
 // loadToken reads the token, creating it on first start. The file is
@@ -31,7 +33,7 @@ import (
 // token left readable by an older version.
 func loadToken() (string, error) {
 	path := config.TokenPath()
-	tok := ""
+	var tok string
 	if b, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(b))) >= 32 {
 		tok = strings.TrimSpace(string(b))
 	} else {

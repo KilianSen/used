@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"syscall"
@@ -17,7 +18,9 @@ $id = '{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.
 [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier($id).Show([Windows.UI.Notifications.ToastNotification]::new($t))`
 
 func show(title, body string) error {
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", toast)
+	ctx, cancel := context.WithTimeout(context.Background(), showTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "powershell.exe", "-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", toast)
 	cmd.Env = append(os.Environ(), "USED_TITLE=used: "+title, "USED_BODY="+body)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
 	return cmd.Run()

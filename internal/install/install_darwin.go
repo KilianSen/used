@@ -5,6 +5,7 @@ import (
 	"html"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 const label = "io.github.kiliansen.used"
@@ -24,9 +25,9 @@ func logPath() string {
 }
 
 func plist(exe, logPath string, args ...string) string {
-	var argv string
+	var argv strings.Builder
 	for _, a := range append([]string{exe}, args...) {
-		argv += "<string>" + html.EscapeString(a) + "</string>"
+		argv.WriteString("<string>" + html.EscapeString(a) + "</string>")
 	}
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -41,7 +42,7 @@ func plist(exe, logPath string, args ...string) string {
 	<key>StandardOutPath</key><string>%s</string>
 </dict>
 </plist>
-`, label, argv, html.EscapeString(logPath), html.EscapeString(logPath))
+`, label, argv.String(), html.EscapeString(logPath), html.EscapeString(logPath))
 }
 
 func install(exe string) (string, error) {

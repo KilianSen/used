@@ -59,6 +59,9 @@ type Status struct {
 	Evidence    []sense.Evidence `json:"evidence,omitempty"`
 	Sessions    []SessionStatus  `json:"sessions,omitempty"` // per login session, from session agents
 	Trace       []string         `json:"trace,omitempty"`    // decision steps, for `used explain`
+	// IgnoredInput is the latest input seen while unused that didn't change
+	// that: over a remote session, under a release, at a locked screen.
+	IgnoredInput time.Time `json:"-"`
 }
 
 // SessionStatus is one login session's own state, reported by its agent.
@@ -81,8 +84,9 @@ func Rank(s State) int {
 		return 2
 	case Present:
 		return 1
+	default:
+		return 0
 	}
-	return 0
 }
 
 // How much we trust each input source.
@@ -194,6 +198,9 @@ func (m *Machine) Update(r sense.Reading) (s Status, changed bool) {
 		if state == Unused {
 			m.unusedAt = r.At
 		}
+	}
+	if state == Unused && r.Source != sense.SourceNone && lastInput.After(m.unusedAt) {
+		m.st.IgnoredInput = lastInput
 	}
 	m.st.State = state
 	if state != Unused {

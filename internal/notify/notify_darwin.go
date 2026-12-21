@@ -1,6 +1,7 @@
 package notify
 
 import (
+	"context"
 	"os/exec"
 	"strconv"
 )
@@ -10,5 +11,7 @@ import (
 func show(title, body string) error {
 	script := "display notification " + strconv.Quote(body) + " with title " + strconv.Quote("used") +
 		" subtitle " + strconv.Quote(title)
-	return exec.Command("osascript", "-e", script).Run()
+	ctx, cancel := context.WithTimeout(context.Background(), showTimeout)
+	defer cancel()
+	return exec.CommandContext(ctx, "osascript", "-e", script).Run()
 }

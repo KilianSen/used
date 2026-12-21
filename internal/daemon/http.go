@@ -24,6 +24,9 @@ type LeaseRequest struct {
 	PID  int               `json:"pid"`
 	TTL  string            `json:"ttl,omitempty"`
 	Meta map[string]string `json:"meta,omitempty"`
+	// Detached: no process on this machine; ends on DELETE or after TTL.
+	// Always so over TCP, where PID is ignored.
+	Detached bool `json:"detached,omitempty"`
 }
 
 type OverrideRequest struct {
@@ -67,13 +70,8 @@ func (d *Daemon) routes() http.Handler {
 	})
 	mux.HandleFunc("POST /v1/workloads", d.addLease)
 	mux.HandleFunc("DELETE /v1/workloads/{id}", func(w http.ResponseWriter, r *http.Request) {
-		l, ok := d.reg.Get(r.PathValue("id"))
+		l, ok := d.lease(w, r)
 		if !ok {
-			fail(w, http.StatusNotFound, "no such workload")
-			return
-		}
-		if err := d.mayLease(r, l.PID); err != nil {
-			fail(w, http.StatusForbidden, err.Error())
 			return
 		}
 		if l, ok = d.reg.Remove(l.ID); !ok {
@@ -83,6 +81,27 @@ func (d *Daemon) routes() http.Handler {
 		d.publish("workload.ended", &l)
 		w.WriteHeader(http.StatusNoContent)
 	})
+	mux.HandleFunc("PUT /v1/workloads/{id}", func(w http.ResponseWriter, r *http.Request) {
+		l, ok := d.lease(w, r)
+		if !ok {
+			return
+		}
+		var req LeaseRequest
+		ttl, ok := decode(w, r, &req, func() string { return req.TTL })
+		if !ok {
+			return
+		}
+		if l, ok = d.reg.Renew(l.ID, ttl); !ok {
+			fail(w, http.StatusNotFound, "no such workload")
+			return
+		}
+		reply(w, http.StatusOK, l)
+	})
+	mux.HandleFunc("GET /v1/restore", func(w http.ResponseWriter, r *http.Request) {
+		reply(w, http.StatusOK, d.restoreStatus())
+	})
+	mux.HandleFunc("POST /v1/restore", d.postRestore)
+	mux.HandleFunc("DELETE /v1/restore", d.deleteRestore)
 	mux.HandleFunc("POST /v1/override", func(w http.ResponseWriter, r *http.Request) {
 		if err := d.mayOverride(r); err != nil {
 			fail(w, http.StatusForbidden, err.Error())
@@ -104,20 +123,60 @@ func (d *Daemon) routes() http.Handler {
 	return mux
 }
 
+// lease finds the workload in the path if the caller may change it, else it
+// answers the request. A token sees only its own.
+func (d *Daemon) lease(w http.ResponseWriter, r *http.Request) (workload.Lease, bool) {
+	l, ok := d.reg.Get(r.PathValue("id"))
+	name, remote := remoteName(r)
+	if !ok || remote && (l.PID != 0 || l.Owner != name) {
+		fail(w, http.StatusNotFound, "no such workload")
+		return l, false
+	}
+	if !remote {
+		if err := d.mayLease(r, l.PID); err != nil {
+			fail(w, http.StatusForbidden, err.Error())
+			return l, false
+		}
+	}
+	return l, true
+}
+
 func (d *Daemon) addLease(w http.ResponseWriter, r *http.Request) {
 	var req LeaseRequest
 	ttl, ok := decode(w, r, &req, func() string { return req.TTL })
 	if !ok {
 		return
 	}
-	if req.PID == 0 {
+	name, remote := remoteName(r)
+	detached := remote || req.Detached
+	switch {
+	case detached:
+		req.PID = 0
+	case req.PID == 0:
 		req.PID = peerPID(r.Context())
 	}
-	if err := d.mayLease(r, req.PID); err != nil {
-		fail(w, http.StatusForbidden, err.Error())
+	if !remote { // remote: the token's scope was checked
+		if err := d.mayLease(r, req.PID); err != nil {
+			fail(w, http.StatusForbidden, err.Error())
+			return
+		}
+	}
+	// Under the lock that starts the action: a job is either seen by it or
+	// refused.
+	d.restoreMu.Lock()
+	if d.restore.Phase == RestoreExecuting {
+		d.restoreMu.Unlock()
+		fail(w, http.StatusServiceUnavailable, "this machine is going down")
 		return
 	}
-	l, err := d.reg.Add(req.Tag, req.PID, ttl, req.Meta)
+	var l workload.Lease
+	var err error
+	if detached {
+		l, err = d.reg.AddDetached(req.Tag, name, ttl, req.Meta)
+	} else {
+		l, err = d.reg.Add(req.Tag, req.PID, ttl, req.Meta)
+	}
+	d.restoreMu.Unlock()
 	if err != nil {
 		fail(w, http.StatusBadRequest, err.Error())
 		return
@@ -129,6 +188,7 @@ func (d *Daemon) addLease(w http.ResponseWriter, r *http.Request) {
 
 // stream writes events as NDJSON until the client goes away.
 func (d *Daemon) stream(w http.ResponseWriter, r *http.Request) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{}) // the TCP server's is for requests
 	ch, stop := d.bus.Subscribe(64)
 	defer stop()
 	w.Header().Set("Content-Type", "application/x-ndjson")
@@ -147,6 +207,9 @@ func (d *Daemon) stream(w http.ResponseWriter, r *http.Request) {
 		case m, ok := <-ch:
 			if !ok {
 				return
+			}
+			if c := connFrom(r.Context()); c.remote && !c.valid() {
+				return // the token was revoked meanwhile
 			}
 			if _, err := w.Write(append(m.Body, '\n')); err != nil {
 				return

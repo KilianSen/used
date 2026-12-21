@@ -24,6 +24,13 @@ func wolNight() *Log {
 	return l
 }
 
+// quietNight is wolNight before anyone comes by.
+func quietNight() *Log {
+	l := New(0)
+	l.Record(Transition{At: at(0), To: presence.Unused, Reasons: []string{"no_input_since_unused"}})
+	return l
+}
+
 func TestQuery(t *testing.T) {
 	l := wolNight()
 
@@ -38,7 +45,7 @@ func TestQuery(t *testing.T) {
 	if r := l.Query(at(45), at(60)); r.Used || !r.Complete || r.StateAtSince != presence.Unused || len(r.Transitions) != 0 {
 		t.Fatalf("after use: %+v", r)
 	}
-	if r := l.Query(at(10), at(25)); r.Used || r.FirstUsedAt != nil || r.LastUsedAt != nil {
+	if r := quietNight().Query(at(10), at(25)); !r.Complete || r.Used || r.FirstUsedAt != nil || r.LastUsedAt != nil {
 		t.Fatalf("before use: %+v", r)
 	}
 
@@ -57,7 +64,7 @@ func TestQuery(t *testing.T) {
 
 func TestIncomplete(t *testing.T) {
 	l := wolNight()
-	r := l.Query(at(-60), at(20))
+	r := quietNight().Query(at(-60), at(20))
 	if r.Complete || r.Used || r.StateAtSince != "" || !r.CoveredFrom.Equal(at(0)) {
 		t.Fatalf("before daemon start: %+v", r)
 	}
@@ -117,11 +124,16 @@ func TestRecordClockStepBack(t *testing.T) {
 	}
 }
 
+// open is Open without knowing when the machine booted.
+func open(path string, max int, now time.Time) (*Log, error) {
+	return Open(Options{Path: path, Max: max, Now: now, Write: writeFile})
+}
+
 func writeFile(path string, data []byte) error { return os.WriteFile(path, data, 0o644) }
 
 func TestPersistAcrossRestarts(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "history.jsonl")
-	l, err := Open(path, 0, at(0), writeFile)
+	l, err := open(path, 0, at(0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +144,7 @@ func TestPersistAcrossRestarts(t *testing.T) {
 	l.Close()
 
 	// `used update`: back after a few seconds. Bridged, still complete.
-	l, err = Open(path, 0, at(40.1), writeFile)
+	l, err = open(path, 0, at(40.1))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -144,7 +156,7 @@ func TestPersistAcrossRestarts(t *testing.T) {
 	l.Close()
 
 	// Stopped for an hour (crash, stopped service): that hour is unknown.
-	l, err = Open(path, 0, at(110), writeFile)
+	l, err = open(path, 0, at(110))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -160,7 +172,7 @@ func TestPersistAcrossRestarts(t *testing.T) {
 
 func TestPersistCompacts(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "history.jsonl")
-	l, err := Open(path, 3, at(0), writeFile)
+	l, err := open(path, 3, at(0))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -172,9 +184,135 @@ func TestPersistCompacts(t *testing.T) {
 	if n := bytes.Count(b, []byte("\n")); n > 7 {
 		t.Fatalf("file not compacted: %d lines", n)
 	}
-	l, _ = Open(path, 3, at(19.5), writeFile)
+	l, _ = open(path, 3, at(19.5))
 	defer l.Close()
 	if r := l.Query(time.Time{}, at(20)); !r.CoveredFrom.Equal(at(17)) {
 		t.Fatalf("kept the wrong transitions: covered from %v", r.CoveredFrom)
+	}
+}
+
+// A machine off from 06:10 and booted at 08:00 (by Wake-on-LAN), with the
+// daemon back 30 s later.
+func TestPoweredOff(t *testing.T) {
+	down := func(time.Time) bool { return true }
+	for _, c := range []struct {
+		name   string
+		end    func(*Log)
+		opts   Options
+		want   presence.State // at 07:59, when the wake packet was sent
+		unused bool           // nobody used it since then, for certain
+	}{
+		{"shutdown", func(l *Log) { l.Stopped(at(10), true) }, Options{}, Off, true},
+		{"power loss, service", func(l *Log) { l.Alive(at(10)) }, Options{CrashIsOff: true}, Off, true},
+		{"power loss, per user", func(l *Log) { l.Alive(at(10)) }, Options{}, "", false},
+		{"daemon stopped before", func(l *Log) { l.Stopped(at(10), false) }, Options{CrashIsOff: true}, "", false},
+		{"stopped, but the OS logged a shutdown", func(l *Log) { l.Stopped(at(10), false) }, Options{WentDownAt: down}, Off, true},
+		{"v0.4.1", func(l *Log) {
+			_ = writeFile(l.alive, []byte(at(10).Format(time.RFC3339Nano)+"\n"))
+		}, Options{CrashIsOff: true}, "", false},
+		{"daemon late after boot", func(l *Log) { l.Stopped(at(10), true) }, Options{Boot: at(100)}, "", false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "history.jsonl")
+			l, err := open(path, 0, at(0))
+			if err != nil {
+				t.Fatal(err)
+			}
+			l.Record(Transition{At: at(0), To: presence.Active})
+			c.end(l)
+			l.Close()
+
+			c.opts.Path, c.opts.Now, c.opts.Write = path, at(120.5), writeFile
+			if c.opts.Boot.IsZero() {
+				c.opts.Boot = at(120)
+			}
+			if l, err = Open(c.opts); err != nil {
+				t.Fatal(err)
+			}
+			defer l.Close()
+			l.Record(Transition{At: at(120.5), To: presence.Unused})
+			since := at(119)
+			if c.opts.Boot.Equal(at(100)) {
+				since = at(99)
+			}
+			r := l.Query(since, at(130))
+			if r.StateAtSince != c.want && c.unused || r.Used || r.Complete != c.unused {
+				t.Fatalf("%+v", r)
+			}
+		})
+	}
+}
+
+// A start that fails before the daemon runs doesn't count as watching.
+func TestFailedStartIsNotRunning(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	l, _ := open(path, 0, at(0))
+	l.Record(Transition{At: at(0), To: presence.Unused})
+	l.Alive(at(5))
+	l.Close()
+	l, _ = open(path, 0, at(6)) // never calls Alive
+	l.Close()
+	l, err := Open(Options{Path: path, Now: at(120.5), Boot: at(120), Write: writeFile, CrashIsOff: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if r := l.Query(at(60), at(121)); r.Complete {
+		t.Fatalf("unwatched time read as off: %+v", r)
+	}
+}
+
+func TestSlept(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	l, _ := open(path, 0, at(0))
+	l.Record(Transition{At: at(0), To: presence.Active})
+	l.Slept(at(10), at(100), presence.Active)
+	if r := l.Query(at(50), at(110)); r.Used || !r.Complete || r.StateAtSince != Asleep {
+		t.Fatalf("asleep: %+v", r)
+	}
+	if r := l.Query(at(0), at(110)); r.UsedSeconds != 600 {
+		t.Fatalf("sleep counted as use: %+v", r)
+	}
+	l.AmendSleep(at(10), Off, "powered_off")
+	l.Close()
+	l, _ = open(path, 0, at(100)) // the correction is on disk
+	defer l.Close()
+	if r := l.Query(at(50), at(110)); r.Used || !r.Complete || r.StateAtSince != Off || r.Transitions[0].From != Off {
+		t.Fatalf("amended: %+v", r)
+	}
+}
+
+// The clock ran an hour ahead at boot and was corrected: what was recorded
+// meanwhile lies in the future, or was moved there.
+func TestClockSetBackHidesNothing(t *testing.T) {
+	l := New(0)
+	l.Record(Transition{At: at(0), To: Off})
+	l.Record(Transition{At: at(120), From: Off, To: presence.Unused})
+	if r := l.Query(at(59), at(65)); r.Complete || r.Used {
+		t.Fatalf("clock set back: %+v", r)
+	}
+	l.Record(Transition{At: at(65), From: presence.Unused, To: presence.Active})
+	l.Record(Transition{At: at(80), From: presence.Active, To: presence.Unused})
+	for _, now := range []float64{90, 130} { // before and after the clock catches up
+		if r := l.Query(at(59), at(now)); !r.Used || r.FirstUsedAt == nil || r.LastUsedAt == nil {
+			t.Fatalf("use hidden at %v: %+v", now, r)
+		}
+	}
+}
+
+func TestCrashWhileMachineRanOn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	l, _ := open(path, 0, at(0))
+	l.Record(Transition{At: at(0), To: presence.Unused})
+	l.Alive(at(5))
+	l.Close()
+	l, err := Open(Options{Path: path, Now: at(120.5), Boot: at(120), Write: writeFile, CrashIsOff: true,
+		RanAfter: func(last, boot time.Time) bool { return last.Equal(at(5)) && boot.Equal(at(120)) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if r := l.Query(at(60), at(121)); r.Complete {
+		t.Fatalf("read as off: %+v", r)
 	}
 }

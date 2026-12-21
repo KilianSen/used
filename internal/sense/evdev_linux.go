@@ -66,7 +66,10 @@ func (e *evdev) scan() {
 
 func skipDevice(name string) bool {
 	sys := "/sys/class/input/" + name + "/device"
-	if real, err := filepath.EvalSymlinks(sys); err != nil || strings.Contains(real, "/devices/virtual/") {
+	// Virtual devices are software (uinput), except uhid: real Bluetooth
+	// keyboards and mice, handled by BlueZ.
+	if real, err := filepath.EvalSymlinks(sys); err != nil ||
+		strings.Contains(real, "/devices/virtual/") && !strings.Contains(real, "/devices/virtual/misc/uhid/") {
 		return true
 	}
 	label, _ := os.ReadFile(sys + "/name")

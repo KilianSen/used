@@ -79,7 +79,7 @@ func ARGB32(img image.Image) (w, h int, data []byte) {
 	data = make([]byte, 0, r.Dx()*r.Dy()*4)
 	for y := r.Min.Y; y < r.Max.Y; y++ {
 		for x := r.Min.X; x < r.Max.X; x++ {
-			c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA)
+			c := color.NRGBAModel.Convert(img.At(x, y)).(color.NRGBA) //nolint:forcetypeassert // what this model returns
 			data = append(data, c.A, c.R, c.G, c.B)
 		}
 	}

@@ -123,7 +123,6 @@ func stopAgents(exe string) int {
 	return n
 }
 
-func startSystem() error   { return run("systemctl", "start", "used.service") }
 func stopSystem() error    { return run("systemctl", "stop", "used.service") }
 func restartSystem() error { return run("systemctl", "restart", "used.service") }
 

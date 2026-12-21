@@ -7,9 +7,11 @@
 **is a human using this machine right now?** — and reports that, together with
 performance metrics, to whoever subscribes (webhooks, MQTT, local API, CLI).
 
-It **detects and reports only**. It never starts, pauses, throttles or kills
-anything. Whatever consumes its output (a k8s-like scheduler, a render farm,
-a home-automation hub) decides what to do.
+It **detects and reports**. It never starts, pauses, throttles or kills
+workloads. Whatever consumes its output (a k8s-like scheduler, a render farm,
+a home-automation hub) decides what to do. The one action it can take, only
+on request and only if the config allows it, is to return the machine to an
+earlier state: off or asleep (§6.9).
 
 ---
 
@@ -31,7 +33,8 @@ a home-automation hub) decides what to do.
 
 **Non-goals**
 
-- Acting on the state (scheduling, job control, power management).
+- Acting on the state by itself (scheduling, job control, power management).
+  Restore (§6.9) acts only when asked, and is off by default.
 - Capturing input content, screen content, window titles or URLs.
 - Fleet coordination. Every machine reports independently; aggregation is
   the receiver's job.
@@ -186,7 +189,7 @@ One binary, three ways to run it:
 │   ├─ sessions          one presence machine per connected agent               │
 │   ├─ workloads         leases + static rules (§4)                             │
 │   ├─ metrics           CPU, memory, GPU; user / workload split (§5)           │
-│   ├─ history           in-memory transition log (§6.8)                        │
+│   ├─ history           transition log, kept on disk (§6.8)                    │
 │   └─ outputs           local API, webhooks, MQTT, notifications               │
 │                                                                               │
 │  used agent             one per login session, runs as that user              │
@@ -288,11 +291,17 @@ process can see on its own (`internal/sense/system_*.go`):
 
 ### 3.3 Sleep
 
-The daemon ticks every second. A gap of more than 30 s between ticks means
-the machine slept (or the daemon was frozen): the history records `unused`
-(reason `suspended`) from the last tick before the gap, all machines are
-latched again, so after waking only new input counts, and agents are given
-time to send a fresh reading rather than being reported lost.
+The daemon ticks every second and compares the OS's clocks with and without
+time asleep (`internal/power`). When they drift apart by 2 s or more the
+machine slept: the history records `asleep` from the last tick until the
+wake, all machines are latched again, so after waking only new input counts,
+and agents are given time to send a fresh reading rather than being reported
+lost. A gap of more than 30 s between ticks without that proof (a frozen
+daemon) is handled the same way but recorded as `unused`.
+
+Windows also logs what it came back from (Kernel-Boot event 27). About 10 s
+after waking, the entry is corrected to `off` (a shutdown with Fast Startup)
+or `hibernated`. Linux and macOS hibernation shows as `asleep`.
 
 ### 3.4 IPC
 
@@ -363,9 +372,10 @@ DELETE /v1/workloads/{id}          → 204
 ```
 
 A lease covers the PID and its descendants. Leases always expire; an
-empty tag becomes `pid-<pid>`. Leases live in memory and end with the
-daemon. **Planned**: `PUT /v1/workloads/{id}/renew`, `cgroup` and
-`job_object` matches in a lease.
+empty tag becomes `pid-<pid>`. `PUT /v1/workloads/{id}` with a new `ttl`
+renews one. The system daemon keeps leases over a restart; a per-user
+daemon's end with it. **Planned**: `cgroup` and `job_object` matches in a
+lease.
 
 ### 4.3 Static rules
 
@@ -486,6 +496,7 @@ whose load all counts as user), `none` otherwise. All CPU percentages and
 | `heartbeat`         | Every `report.heartbeat` (default `60s`): full state + fresh metrics. |
 | `override.changed`  | `hold` / `release` set or cleared.                      |
 | `workload.started` / `workload.ended` | Lease created / ended (removed, root process gone or expired). Carries `lease`. |
+| `restore.waiting` / `restore.pending` / `restore.cancelled` / `restore.executing` / `restore.failed` | A restore moves on (§6.9). Carries `restore`. |
 | `daemon.started`    | Daemon came up (`seq` restarts at 1).                   |
 | `agent.lost`        | A session agent stopped reporting while its session lives on (§3.1). Carries `session: {id, user_hash}`. |
 
@@ -545,8 +556,10 @@ and the first line of `GET /v1/events` are payloads with `event: "status"`
   `evidence[].detail` is a fixed string (`d3d`, `microphone`, …) except for
   assertions, whose app-supplied text (which may name what's playing) is
   only included with `report.app_names = true`.
-- `lease` (workload events) and `session` (`agent.lost`) are present only on
-  those events.
+- `lease` (workload events), `session` (`agent.lost`) and `restore`
+  (`restore.*`) are present only on those events.
+- A workload with `pid` 0 is detached (§6.9); `owner` is the token that
+  registered it.
 - The schema is versioned; additive changes only within a major version.
   **Planned**: a JSON Schema file with each release.
 
@@ -561,7 +574,9 @@ and the first line of `GET /v1/events` are payloads with `event: "status"`
 - `X-Used-Event`, `X-Used-Delivery` (event id, for idempotency); custom
   headers (e.g. a bearer token), values may be `env:` / `file:` references.
 - Retries a failing delivery with exponential backoff (1 s → 5 min, jitter)
-  until it succeeds; in order per endpoint. Events arriving meanwhile wait
+  until it succeeds; in order per endpoint. An event the endpoint rejects
+  as such (status 400, 413 or 422) is logged and dropped instead, so it
+  can't block those behind it. Events arriving meanwhile wait
   in a queue of 1024 per endpoint; when it is full the oldest heartbeat is
   dropped first (the next carries the same state), state changes and
   workload/override events are kept; `seq` shows any gap. The queue is in
@@ -626,7 +641,11 @@ GET    /v1/events              NDJSON stream: the current status, then every eve
 GET    /v1/explain             snapshot with decision trace, filtered evidence, leases, rules, presence config
 GET    /v1/history?since=T     "was it used since T?" (§6.8)
 POST   /v1/workloads           register a lease (§4.2)
+PUT    /v1/workloads/{id}      { "ttl": "1h" }: make a lease end that long from now
 DELETE /v1/workloads/{id}      end a lease
+GET    /v1/restore             the latest restore (§6.9)
+POST   /v1/restore             { "at": T, "grace": "60s", "reason": "…", "dry_run": false }
+DELETE /v1/restore             cancel it
 POST   /v1/override            { "mode": "hold" | "release" | "none", "for": "2h", "sticky": false }
 POST   /v1/agent               session agent stream (NDJSON readings; system daemon only, else 404)
 POST   /v1/shutdown            stop the per-user daemon (used by install/update)
@@ -634,7 +653,7 @@ POST   /v1/shutdown            stop the per-user daemon (used by install/update)
 
 Errors are `{"error": "…"}` with a 4xx status. Request bodies are capped at
 64 KB; request headers must arrive within 10 s. **Planned**: Prometheus
-`/metrics`, optionally on TCP.
+`/metrics`.
 
 The per-user daemon's socket is private to its user (`0600`) and checks
 nothing. The system daemon's endpoint is reachable by every local user
@@ -645,7 +664,9 @@ request against the peer identity from §3.4:
 |--------------------------|-------------|
 | `GET` anything           | everyone |
 | `POST /v1/override`      | root/admin, the token, or a process in a login session (on unix running as that session's user) |
-| `POST/DELETE /v1/workloads` | root/admin, the token; with `workloads.allow_user_leases = true` anyone, for their own process only |
+| `POST/PUT/DELETE /v1/workloads` | root/admin, the token; with `workloads.allow_user_leases = true` anyone, for their own process only |
+| `POST /v1/restore`       | root/admin, the token (system daemon only) |
+| `DELETE /v1/restore`     | as `POST /v1/override` |
 | `POST /v1/agent`         | a process in a login session, for that session only (unix: as its user) |
 | `POST /v1/shutdown`      | nobody (403): use the service manager or `used uninstall --system` |
 
@@ -656,6 +677,29 @@ characters) and rewritten admin-only on every start. It is for schedulers
 running as service accounts: send it as `Authorization: Bearer …`. The CLI
 reads it when it can (root/admin only) and sends it only to the system
 endpoint.
+
+**TCP** (`[api] listen`, system daemon only, off by default) serves
+containers and other machines. TCP doesn't say who is calling, so every
+request, reads included, needs a named token as `Authorization: Bearer …`.
+`used token create NAME --scope …` prints it once; `<system dir>/tokens.json`
+(admin-only) keeps a hash. Revoking takes effect without a restart. The admin
+token above isn't accepted.
+
+| Scope       | Allows |
+|-------------|--------|
+| `read`      | `GET` status, events, explain, history, restore |
+| `workloads` | register detached workloads; renew and end the token's own |
+| `restore`   | `POST` and `DELETE /v1/restore` |
+
+Nothing else is available over TCP. Addresses other than a loopback IP use
+TLS with a certificate made on first use (`<system dir>/api.crt`), which
+clients pin by its SHA-256 fingerprint or pass as CA (`curl --cacert`). An
+address that can't be bound yet (a bridge that comes up after boot) is
+retried every 10 s. The CLI uses it with `USED_API`, `USED_TOKEN` and
+`USED_FINGERPRINT`.
+
+A container that has the socket mounted needs none of this, but on Linux a
+container running as the host's root counts as root there.
 
 **Pipe DACL** (Windows): SYSTEM, Administrators and the pipe's owner full
 control; authenticated users read, write and query but not
@@ -679,6 +723,11 @@ used history [--since D|T] [--json] [--exit-code]
 used explain [--json]                why the machine is in its current state
 used exec --tag T [--ttl D] [--meta k=v] [--strict] -- cmd
                                      run cmd as a workload `used` ignores
+used restore --at T [--grace D] [--reason R] [--dry-run]
+                                     back to the state at T if nobody used it since (§6.9)
+used restore status | cancel
+used token create NAME --scope S,… | list | revoke NAME
+                                     API tokens for TCP (admin)
 used hold [--for D]                  force `present`
 used release [--for D] [--sticky]    force `unused`
 used auto                            clear hold/release
@@ -706,7 +755,7 @@ dir for a per-user daemon — so they survive restarts, and answers for a
 window:
 
 ```json
-GET /v1/history?since=2h          (or an RFC 3339 time; empty = since daemon start)
+GET /v1/history?since=2h          (or an RFC 3339 time; empty = as far back as recorded)
 {
   "since": "…", "until": "…",
   "covered_from": "…",            // earliest time the log knows the state; null = nothing recorded
@@ -726,16 +775,88 @@ GET /v1/history?since=2h          (or an RFC 3339 time; empty = since daemon sta
 - Restarts: the daemon notes once a minute that it's alive. On start, an
   absence of up to 2 minutes (`used update`) is bridged; a longer one (a
   crash, a stopped service) is recorded as state `unknown` (reason
-  `daemon_stopped`) until the daemon is back. A machine that was off
-  between two wakes doesn't affect a window starting after the wake.
-- Sleep is recorded as `unused` (reason `suspended`, §3.3). If the wall
-  clock steps back, a transition is moved up to the previous one's time, so
-  the log stays ordered.
+  `daemon_stopped`) until the daemon is back.
+- Powered off: if the machine booted since, the time from the daemon's end to
+  the boot is recorded as `off` (reason `powered_off`). Nobody used it then,
+  so the window stays complete, and `since` may be the time the wake packet
+  was sent. This needs evidence that the daemon ended with the machine: the
+  service manager said so (Windows, systemd), the login records show a
+  shutdown within 2 minutes (macOS), or the system daemon ended without a
+  word (power loss) and the OS log (Windows System log, systemd journal) has
+  nothing later from before the boot; never on macOS. Otherwise, or if the daemon came up more than
+  2 minutes after the boot, the unwatched time is `unknown`.
+- Sleep is recorded as `asleep` or `hibernated` (reason `suspended` or
+  `hibernated`, §3.3), also when the machine was unused before. `off`,
+  `asleep`, `hibernated` and `unknown` exist only in the history, as
+  `state_at_since` and in `transitions`; `presence.state` never has them.
+- If the wall clock steps back, a transition is moved up to the previous
+  one's time, so the log stays ordered. While entries lie in the future, no
+  window is complete, and use among them counts.
+- `ignored_input: true` means someone gave input that the settings don't
+  count as use: over a remote session, at a locked screen, or during a
+  `release`. It doesn't change `used`.
 - `used history --exit-code` is meant for shutdown scripts: 0 nobody used
   it, 3 used, 4 unknown (not complete and not used), 1 daemon not running.
   Anything but 0 means "don't power off".
 - Pushed consumers don't need this: `presence.last_used` in every payload
   carries the same answer.
+
+### 6.9 Restore
+
+`POST /v1/restore {"at": T}` returns the machine to the state it had at T,
+typically when a scheduler sent the wake packet. The caller can't ask for a
+shutdown as such, only for a state the machine was in, so a leaked token
+can't switch off a machine that someone has used since it came up. It can
+switch off an untouched one within the limits on T below.
+
+| State at T | Action |
+|------------|--------|
+| `off` | shut down |
+| `asleep` / `hibernated` | sleep / hibernate |
+| `active`, `present`, `unused` | none (200, phase `nothing`) |
+| `unknown`, or T outside the history | refused (409) |
+
+It is also refused if the machine was used or got any input since T (also
+input that doesn't count as use, like RDP), if the history since T has gaps,
+if T is older than `restore.max_age` (24 h), if the machine came up more than
+15 minutes after T (then T wasn't this wake), if a Windows session has or had no agent for more than 90 s (the
+service sees no input itself), if the OS can't do it (all 409), or if
+`restore.allow` doesn't list it (403). `dry_run` answers without acting.
+
+An accepted request (202) goes through phases, published as `restore.*`:
+
+1. `waiting` while any workload is registered. A job without a process on
+   the machine registers a **detached** workload (`"detached": true`; always
+   so over TCP): it ends on `DELETE` or when its TTL runs out.
+2. `pending` for `restore.grace` (a request can only ask for longer). Every
+   logged-in session is notified, also with `[notify]` off.
+3. `executing`, then `done` once the OS accepted the sleep, or `failed`. A
+   shutdown that hasn't happened after 5 minutes is `failed`, though a
+   program that held it up may still let it through later. If something
+   objects (an inhibitor, a program keeping the machine awake, a locked
+   Windows session), it goes back to `pending` with the reason in `detail`
+   and tries every 30 s for 30 minutes. New workloads get 503 meanwhile.
+
+All conditions are checked again every second and right before acting. Input, a
+`hold`, a gap or a sleep in between cancels it (`cancelled`); a new workload
+sends it back to `waiting`. There is one restore at a time: a request during
+another one gets that one's status. A restart of the daemon forgets it, but
+not the workloads.
+
+Without `restore.force` it doesn't override programs or inhibitors that
+object; that ends in `failed` with the reason. On macOS a shutdown needs
+`force` whenever someone is logged in, because it kills their apps.
+
+Limits:
+
+- Not detected: someone who wakes or switches on the machine around T but
+  never touches it (the warning is for them), and people on SSH: give their
+  work a workload.
+- T comes from the caller's clock. Waking from sleep takes a second or two,
+  so with a caller's clock that runs ahead, T can fall after the wake and
+  the answer is `nothing`. Send a time a few seconds before the packet.
+- Wayland desktops that never set logind's idle hint (often KDE, Sway) read
+  as active whenever they're unlocked, so restore is refused there.
 
 ---
 
@@ -783,6 +904,15 @@ app_names = false                  # include app-supplied assertion text in evid
 labels    = {}                     # e.g. { site = "office-a" }, copied into machine.labels
 absolute  = false                  # also report load in machine units (§5)
 
+[api]                              # system daemon only (§6.6)
+listen = []                        # e.g. ["172.17.0.1:9427"]; TLS unless a loopback IP
+
+[restore]                          # system daemon only (§6.9)
+allow = []                         # "shutdown", "sleep" (includes hibernate)
+grace = "60s"                      # warning before it acts; at least 10s
+max_age = "24h"                    # how far back a request may go
+force = false                      # override programs and inhibitors that object
+
 [[webhook]]                        # none by default; repeatable
 url     = "https://scheduler.internal/hooks/used"
 secret  = "env:USED_HOOK_SECRET"   # or file:/path, or a literal; empty = unsigned
@@ -819,7 +949,8 @@ user config.
   clipboard. Only timestamps, states, PIDs, and evidence kinds; app-supplied
   assertion text only with `report.app_names = true`.
 - Usernames appear only as `user_hash` (§6.2), salted with the machine ID.
-- Nothing is sent anywhere until a webhook or MQTT broker is configured.
+- Nothing is sent anywhere until a webhook or MQTT broker is configured, and
+  nothing listens on the network until `[api] listen` is.
 - No permission-prompting APIs (no Accessibility, Input Monitoring or Screen
   Recording on macOS).
 - Ignore registrations cannot mask hardware input (§4.4).
@@ -904,7 +1035,8 @@ from boot):
   system install (needs root/admin), then restarts the service; agents
   follow via the version check (§3.1). For a per-user install it re-runs
   `used install`. `--version vX` pins or rolls back; `--check` only reports.
-  The history survives the restart; leases don't (`used exec` registers
+  The history survives the restart, and so do the system daemon's leases
+  (`workloads.json`). A per-user daemon's don't (`used exec` registers
   again only when started again).
 - **Upgrading from v0.3.0**: `used update` is enough on Windows and macOS.
   On Linux run `sudo /usr/local/bin/used install --system` once after
@@ -925,7 +1057,10 @@ internal/bus/             event fan-out to sinks and API streams
 internal/config/          TOML schema, presets, validation, user/system paths, machine ID
 internal/daemon/          engine (probe → workload filter → presence, per session),
                           daemon loop, HTTP API, access control, agent endpoint, Windows agent spawner
-internal/history/         in-memory transition log and "used since T?" query
+internal/history/         transition log and "used since T?" query
+internal/power/           time asleep, boot time, shutdown and wake detection; shutting down and sleeping
+internal/apitoken/        named API tokens with scopes
+internal/apitls/          the TCP listener's certificate and client pinning
 internal/install/         per-user autostart and system service per OS (systemd, launchd, SCM)
 internal/ipc/             unix socket / named pipe, peer and server identity
 internal/macos/           purego bindings for CoreFoundation and friends
@@ -1007,7 +1142,7 @@ Done (v0.4.0):
 - `daemon`: 1 s tick, local API, NDJSON stream, signed webhooks with
   backoff, MQTT (retained state/status, last will, Home Assistant
   discovery), desktop notifications, `used tray`, sleep detection.
-- `history`: in-memory transition log, `GET /v1/history`, `used history
+- `history`: transition log kept on disk, `GET /v1/history`, `used history
   --exit-code`, `presence.last_used` in every payload.
 - System daemon and session agents (§3): `used daemon --system`, `used
   agent`, one presence machine per session, `presence.sessions[]` with
@@ -1028,14 +1163,14 @@ Not yet (planned):
 - Evidence: Windows audio (WASAPI), camera, Windows power requests, Linux
   fullscreen, foreground GPU, allow-listed apps; ext-idle-notify on
   wlroots/KDE; macOS remote-desktop detection; display sleep.
-- Workloads: `PUT /v1/workloads/{id}/renew`, cgroup/Job Object tracking
+- Workloads: cgroup/Job Object tracking
   for `used exec`, lease matches by cgroup or `job_object`, `publisher` /
   `parent` / `job_object` rules.
 - Metrics: disk, network, thermals, power, memory pressure, a separate
   `metrics.interval` and window aggregates; per-PID GPU on AMD/Intel Linux
   (fdinfo).
-- Outputs: persistent webhook queue, mTLS, Prometheus `/metrics` (and TCP),
-  payload JSON Schema, persistent history.
+- Outputs: persistent webhook queue, mTLS, Prometheus `/metrics`,
+  payload JSON Schema.
 - CLI: `used config check`, `used install --tray`.
 - Release: code signing and notarization, package managers.
 
