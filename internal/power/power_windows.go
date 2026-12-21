@@ -65,11 +65,33 @@ func WokeFrom(since time.Time) Sleep {
 }
 
 func bootTypeSince(since time.Time) (string, bool) {
+	xml, ok := newestEvent(fmt.Sprintf(
+		"*[System[Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=27 and TimeCreated[@SystemTime>='%s']]]", eventTime(since)))
+	m := bootType.FindStringSubmatch(xml)
+	if !ok || m == nil {
+		return "", false
+	}
+	return m[1], true
+}
+
+// RanAfter reports whether the System log has entries from between last and
+// the boot, with some margin: then the machine outlived the daemon.
+func RanAfter(last, boot time.Time) bool {
+	from, to := last.Add(2*time.Minute), boot.Add(-time.Minute)
+	if !from.Before(to) {
+		return false
+	}
+	_, ok := newestEvent(fmt.Sprintf("*[System[TimeCreated[@SystemTime>='%s' and @SystemTime<='%s']]]", eventTime(from), eventTime(to)))
+	return ok
+}
+
+func eventTime(t time.Time) string { return t.UTC().Format("2006-01-02T15:04:05.000Z") }
+
+// newestEvent returns the newest event of the System log that matches.
+func newestEvent(xpath string) (string, bool) {
 	const channelPath, reverse, renderXML = 0x1, 0x200, 1
 	channel, _ := windows.UTF16PtrFromString("System")
-	query, _ := windows.UTF16PtrFromString(fmt.Sprintf(
-		"*[System[Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=27 and TimeCreated[@SystemTime>='%s']]]",
-		since.UTC().Format("2006-01-02T15:04:05.000Z")))
+	query, _ := windows.UTF16PtrFromString(xpath)
 	if pEvtQuery.Find() != nil {
 		return "", false
 	}
@@ -88,11 +110,7 @@ func bootTypeSince(since time.Time) (string, bool) {
 	var size, props uint32
 	if ok, _, _ := pEvtRender.Call(0, ev, renderXML, uintptr(len(buf)*2), uintptr(unsafe.Pointer(&buf[0])),
 		uintptr(unsafe.Pointer(&size)), uintptr(unsafe.Pointer(&props))); ok == 0 {
-		return "", false
+		return "", true // there is one, too long to read
 	}
-	m := bootType.FindStringSubmatch(windows.UTF16ToString(buf))
-	if m == nil {
-		return "", false
-	}
-	return m[1], true
+	return windows.UTF16ToString(buf), true
 }

@@ -47,5 +47,8 @@ func WentDownAt(t time.Time) bool {
 	return ok && at.Sub(t).Abs() <= 2*time.Minute
 }
 
+// RanAfter can't be told here: assume the worst.
+func RanAfter(last, boot time.Time) bool { return true }
+
 // WokeFrom can't tell hibernation from sleep here.
 func WokeFrom(time.Time) Sleep { return Suspended }

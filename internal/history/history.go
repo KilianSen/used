@@ -65,6 +65,8 @@ type Report struct {
 	FirstUsedAt  *time.Time     `json:"first_used_at"`            // null = not used
 	LastUsedAt   *time.Time     `json:"last_used_at"`             // until, if used right now
 	StateAtSince presence.State `json:"state_at_since,omitempty"` // empty when not complete
+	StateUntil   *time.Time     `json:"state_until,omitempty"`    // when that state ended (until, if it hasn't)
+	IgnoredInput bool           `json:"ignored_input,omitempty"`  // someone gave input that doesn't count as use (remote, release, locked)
 	Transitions  []Transition   `json:"transitions"`
 }
 
@@ -110,6 +112,10 @@ type Options struct {
 	// the machine. True for a service the OS restarts after a crash, not for
 	// a per-user daemon, which also dies when its user logs out.
 	CrashIsOff bool
+	// RanAfter reports whether the machine was still running well after
+	// last, before it booted at boot: then a crash didn't take it down.
+	// Optional.
+	RanAfter func(last, boot time.Time) bool
 	// WentDownAt reports whether the machine shut down around t, where the
 	// daemon can't tell while being stopped. Optional.
 	WentDownAt func(t time.Time) bool
@@ -150,7 +156,7 @@ func Open(o Options) (*Log, error) {
 		}
 		rebooted := o.Boot.After(last) && !o.Boot.After(now)
 		switch {
-		case rebooted && (end == shutdown || end == running && o.CrashIsOff ||
+		case rebooted && (end == shutdown || end == running && o.CrashIsOff && !(o.RanAfter != nil && o.RanAfter(last, o.Boot)) ||
 			end == stopped && o.WentDownAt != nil && o.WentDownAt(last)):
 			add(last, Off, "powered_off")
 			if now.Sub(o.Boot) > GapTolerance {
@@ -218,6 +224,13 @@ func (l *Log) mark(now time.Time, how string) {
 func (l *Log) Slept(from, to time.Time, before presence.State) {
 	l.Record(Transition{At: from, From: before, To: Asleep, Reasons: []string{"suspended"}})
 	l.Record(Transition{At: to, From: Asleep, To: presence.Unused, Reasons: []string{"resumed"}})
+}
+
+const ignoredInput = "ignored_input"
+
+// Ignored records input at a time when the machine stayed unused.
+func (l *Log) Ignored(at time.Time) {
+	l.Record(Transition{At: at, From: presence.Unused, To: presence.Unused, Reasons: []string{ignoredInput}})
 }
 
 // AmendSleep corrects the sleep recorded from `from` once it's known to have
@@ -313,9 +326,20 @@ func (l *Log) Query(since, now time.Time) Report {
 	}
 	if r.Complete {
 		r.StateAtSince = cur
+		end := now
+		if i < len(items) && items[i].At.Before(now) {
+			end = items[i].At
+		}
+		r.StateUntil = &end
 	}
 	for _, t := range items {
-		if !t.At.Before(start) && !t.At.After(now) {
+		if t.At.Before(start) {
+			continue
+		}
+		if slices.Contains(t.Reasons, ignoredInput) {
+			r.IgnoredInput = true
+		}
+		if !t.At.After(now) {
 			r.Transitions = append(r.Transitions, t)
 		}
 	}
@@ -345,6 +369,14 @@ func (l *Log) Query(since, now time.Time) Report {
 		segStart, cur = items[i].At, items[i].To
 	}
 	span(now)
+	for ; i < len(items); i++ {
+		// Recorded after "now": the clock was set back since. When these
+		// happened is lost, but not that they did.
+		r.Complete = false
+		if s := items[i].To; s != Unknown && !idle(s) && !r.Used {
+			r.Used, r.FirstUsedAt, r.LastUsedAt = true, &now, &now
+		}
+	}
 	r.UsedSeconds = int64(used / time.Second)
 	return r
 }

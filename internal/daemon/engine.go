@@ -146,7 +146,7 @@ func (e *Engine) Tick() Snapshot {
 
 	base, _ := e.base.Update(r)
 	best := base
-	lastUsed := base.LastUsed
+	lastUsed, ignored := base.LastUsed, base.IgnoredInput
 	var sessions []presence.SessionStatus
 	var trace []string
 	ids := make([]string, 0, len(e.agents))
@@ -178,13 +178,16 @@ func (e *Engine) Tick() Snapshot {
 			presence.Rank(st.State) == presence.Rank(best.State) && st.Confidence > best.Confidence {
 			best = st
 		}
+		if st.IgnoredInput.After(ignored) {
+			ignored = st.IgnoredInput
+		}
 		if st.LastUsed != nil && (lastUsed == nil || st.LastUsed.After(*lastUsed)) {
 			lastUsed = st.LastUsed
 		}
 	}
 
 	merged := best
-	merged.LastUsed, merged.Sessions = lastUsed, sessions
+	merged.LastUsed, merged.Sessions, merged.IgnoredInput = lastUsed, sessions, ignored
 	if len(ids) > 0 {
 		merged.Trace = append(slices.Clone(best.Trace),
 			append([]string{fmt.Sprintf("system probe: %s %v", base.State, base.Reasons)}, trace...)...)

@@ -24,6 +24,13 @@ func wolNight() *Log {
 	return l
 }
 
+// quietNight is wolNight before anyone comes by.
+func quietNight() *Log {
+	l := New(0)
+	l.Record(Transition{At: at(0), To: presence.Unused, Reasons: []string{"no_input_since_unused"}})
+	return l
+}
+
 func TestQuery(t *testing.T) {
 	l := wolNight()
 
@@ -38,7 +45,7 @@ func TestQuery(t *testing.T) {
 	if r := l.Query(at(45), at(60)); r.Used || !r.Complete || r.StateAtSince != presence.Unused || len(r.Transitions) != 0 {
 		t.Fatalf("after use: %+v", r)
 	}
-	if r := l.Query(at(10), at(25)); r.Used || r.FirstUsedAt != nil || r.LastUsedAt != nil {
+	if r := quietNight().Query(at(10), at(25)); !r.Complete || r.Used || r.FirstUsedAt != nil || r.LastUsedAt != nil {
 		t.Fatalf("before use: %+v", r)
 	}
 
@@ -57,7 +64,7 @@ func TestQuery(t *testing.T) {
 
 func TestIncomplete(t *testing.T) {
 	l := wolNight()
-	r := l.Query(at(-60), at(20))
+	r := quietNight().Query(at(-60), at(20))
 	if r.Complete || r.Used || r.StateAtSince != "" || !r.CoveredFrom.Equal(at(0)) {
 		t.Fatalf("before daemon start: %+v", r)
 	}
@@ -272,5 +279,40 @@ func TestSlept(t *testing.T) {
 	defer l.Close()
 	if r := l.Query(at(50), at(110)); r.Used || !r.Complete || r.StateAtSince != Off || r.Transitions[0].From != Off {
 		t.Fatalf("amended: %+v", r)
+	}
+}
+
+// The clock ran an hour ahead at boot and was corrected: what was recorded
+// meanwhile lies in the future, or was moved there.
+func TestClockSetBackHidesNothing(t *testing.T) {
+	l := New(0)
+	l.Record(Transition{At: at(0), To: Off})
+	l.Record(Transition{At: at(120), From: Off, To: presence.Unused})
+	if r := l.Query(at(59), at(65)); r.Complete || r.Used {
+		t.Fatalf("clock set back: %+v", r)
+	}
+	l.Record(Transition{At: at(65), From: presence.Unused, To: presence.Active})
+	l.Record(Transition{At: at(80), From: presence.Active, To: presence.Unused})
+	for _, now := range []float64{90, 130} { // before and after the clock catches up
+		if r := l.Query(at(59), at(now)); !r.Used || r.FirstUsedAt == nil || r.LastUsedAt == nil {
+			t.Fatalf("use hidden at %v: %+v", now, r)
+		}
+	}
+}
+
+func TestCrashWhileMachineRanOn(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	l, _ := open(path, 0, at(0))
+	l.Record(Transition{At: at(0), To: presence.Unused})
+	l.Alive(at(5))
+	l.Close()
+	l, err := Open(Options{Path: path, Now: at(120.5), Boot: at(120), Write: writeFile, CrashIsOff: true,
+		RanAfter: func(last, boot time.Time) bool { return last.Equal(at(5)) && boot.Equal(at(120)) }})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	if r := l.Query(at(60), at(121)); r.Complete {
+		t.Fatalf("read as off: %+v", r)
 	}
 }

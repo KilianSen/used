@@ -66,7 +66,7 @@ func cmdUpdate(cfg config.Config, args []string) error {
 		return waitForDaemon(cfg)
 	case install.Installed():
 		return reinstall(cfg) // restarts the daemon from the new binary
-	case dial(cfg).get("/v1/status", &daemon.Event{}) == nil:
+	case dialLocal(cfg).get("/v1/status", &daemon.Event{}) == nil:
 		fmt.Println(dim("a daemon is running but wasn't started by `used install`; restart it to use the new version"))
 	}
 	return nil

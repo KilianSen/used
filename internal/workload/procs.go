@@ -38,6 +38,16 @@ func (c *Procs) Get(pid int) Proc {
 	return p
 }
 
+// startTime is when a process started (ms since the epoch), 0 = unknown.
+func startTime(pid int) int64 {
+	p, err := process.NewProcess(int32(pid))
+	if err != nil {
+		return 0
+	}
+	ms, _ := p.CreateTime()
+	return ms
+}
+
 // Alive reports whether a process exists.
 func Alive(pid int) bool { ok, _ := process.PidExists(int32(pid)); return ok }
 

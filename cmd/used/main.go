@@ -38,6 +38,8 @@ var commands = map[string]command{
 	"explain":   {"                         why the machine is in its current state", cmdExplain},
 	"daemon":    {"[--system]               run in the foreground: probe, API, webhooks", cmdDaemon},
 	"agent":     {"                         report this login session to the system daemon (started for you)", cmdAgent},
+	"restore":   {"--at T [--dry-run]       back to the state at T if nobody used it since; or status, cancel", cmdRestore},
+	"token":     {"create|list|revoke       API tokens for containers and other machines (admin)", cmdToken},
 	"exec":      {"--tag T [--ttl D] -- cmd run cmd as a workload `used` ignores", cmdExec},
 	"hold":      {"[--for D]                force `present` (I'm here, don't schedule)", override("hold")},
 	"release":   {"[--for D] [--sticky]     force `unused` (I'm off, go ahead)", override("release")},
@@ -50,7 +52,7 @@ var commands = map[string]command{
 	"version":   {"                         print version", func(config.Config, []string) error { fmt.Println("used", version); return nil }},
 }
 
-var order = []string{"status", "watch", "history", "explain", "exec", "hold", "release", "auto", "daemon", "agent", "tray", "install", "update", "uninstall", "config", "version"}
+var order = []string{"status", "watch", "history", "explain", "exec", "restore", "token", "hold", "release", "auto", "daemon", "agent", "tray", "install", "update", "uninstall", "config", "version"}
 
 func main() {
 	daemon.Version = version
@@ -102,6 +104,8 @@ func cmdStatus(cfg config.Config, args []string) error {
 	var ev daemon.Event
 	if err := c.get("/v1/status", &ev); err == nil {
 		return show(*asJSON, ev, func() { printStatus(ev.Presence, ev.Metrics, ev.Workloads) })
+	} else if remoteAPI() {
+		return err // a reading of this machine would answer for the wrong one
 	}
 	snap, err := oneShot(cfg)
 	if err != nil {
@@ -177,6 +181,9 @@ func cmdExplain(cfg config.Config, args []string) error {
 
 	var ex daemon.Explain
 	if err := dial(cfg).get("/v1/explain", &ex); err != nil {
+		if remoteAPI() {
+			return err
+		}
 		snap, err := oneShot(cfg)
 		if err != nil {
 			return err
@@ -288,7 +295,7 @@ func userClient(cfg config.Config) *client {
 	if cfg.Socket == "" {
 		cfg.Socket = cfg.SocketPath()
 	}
-	return dial(cfg)
+	return dialLocal(cfg)
 }
 
 // reinstall registers autostart and (re)starts the daemon from this binary.
@@ -325,7 +332,7 @@ func cmdUninstall(cfg config.Config, args []string) error {
 
 // waitForDaemon confirms the freshly registered daemon answers.
 func waitForDaemon(cfg config.Config) error {
-	c := dial(cfg)
+	c := dialLocal(cfg)
 	for range 50 {
 		var ev daemon.Event
 		if c.get("/v1/status", &ev) == nil {

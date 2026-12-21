@@ -1,0 +1,78 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/KilianSen/used/internal/config"
+	"github.com/KilianSen/used/internal/daemon"
+	"github.com/KilianSen/used/internal/history"
+)
+
+// cmdRestore asks the system daemon to put the machine back into the state
+// it had at --at, e.g. before a wake packet (DESIGN.md §6.9).
+func cmdRestore(cfg config.Config, args []string) error {
+	verb := ""
+	if len(args) > 0 && (args[0] == "status" || args[0] == "cancel") {
+		verb, args = args[0], args[1:]
+	}
+	fs := flags("restore")
+	at := fs.String("at", "", "restore the state at this time: RFC 3339, or a duration ago (2h)")
+	grace := fs.Duration("grace", 0, "warning time (default and minimum: restore.grace)")
+	reason := fs.String("reason", "", "shown to whoever is at the machine")
+	dry := fs.Bool("dry-run", false, "only say what would happen")
+	asJSON := fs.Bool("json", false, "print JSON")
+	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+	}
+
+	c := dial(cfg)
+	var st daemon.RestoreStatus
+	switch {
+	case verb == "cancel":
+		if err := c.delete("/v1/restore"); err != nil {
+			return err
+		}
+		fallthrough
+	case verb == "status":
+		if err := c.get("/v1/restore", &st); err != nil {
+			return err
+		}
+	case *at == "":
+		return errors.New("usage: used restore --at T [--grace D] [--reason R] [--dry-run], or used restore status|cancel")
+	default:
+		when, err := history.ParseSince(*at, time.Now())
+		if err != nil {
+			return err
+		}
+		req := daemon.RestoreRequest{At: when, Reason: *reason, DryRun: *dry}
+		if *grace > 0 {
+			req.Grace = grace.String()
+		}
+		if err := c.post("/v1/restore", req, &st); err != nil {
+			return err
+		}
+	}
+	return show(*asJSON, st, func() { printRestore(st) })
+}
+
+func printRestore(st daemon.RestoreStatus) {
+	switch {
+	case st.Phase == daemon.RestoreNone:
+		fmt.Println("no restore requested")
+	case st.Phase == daemon.RestoreNothing:
+		fmt.Printf("nothing to do: the machine was running then (%s)\n", st.StateAt)
+	case st.DryRun:
+		fmt.Printf("would %s: the machine was %s then and nobody used it since\n", st.Action, st.StateAt)
+	default:
+		fmt.Printf("%s: %s (it was %s)\n", st.Phase, st.Action, st.StateAt)
+	}
+	if st.ActsAt != nil {
+		row("acts", "in "+time.Until(*st.ActsAt).Round(time.Second).String())
+	}
+	if st.Detail != "" {
+		row("detail", st.Detail)
+	}
+}

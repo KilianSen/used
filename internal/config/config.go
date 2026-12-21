@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -58,6 +59,18 @@ type Config struct {
 		// load fraction in the payload's metrics.
 		Absolute bool `toml:"absolute"`
 	} `toml:"report"`
+	// API opens the system daemon's API on TCP, for containers and other
+	// machines (tokens: `used token create`). Off by default.
+	API struct {
+		Listen []string `toml:"listen"` // host:port; TLS unless a loopback IP
+	} `toml:"api"`
+	// Restore: what POST /v1/restore may do. Nothing by default.
+	Restore struct {
+		Allow  []string      `toml:"allow"`   // shutdown, sleep (includes hibernate)
+		Grace  time.Duration `toml:"grace"`   // warning before it acts; a request can only lengthen it
+		MaxAge time.Duration `toml:"max_age"` // how far back a request may go
+		Force  bool          `toml:"force"`   // override apps and inhibitors that object
+	} `toml:"restore"`
 	Webhook []webhook.Config `toml:"webhook"`
 	MQTT    mqtt.Config      `toml:"mqtt"`
 	Notify  notify.Config    `toml:"notify"`
@@ -81,6 +94,7 @@ func Default(preset string) (Config, error) {
 	c.Workloads.MaxTTL = 24 * time.Hour
 	c.Report.Heartbeat = time.Minute
 	c.MQTT.QoS = 1
+	c.Restore.Grace, c.Restore.MaxAge = time.Minute, 24*time.Hour
 
 	switch preset {
 	case "", "balanced":
@@ -148,7 +162,31 @@ func (c Config) validate() error {
 	if c.Report.Heartbeat < time.Second {
 		return errors.New("report.heartbeat must be at least 1s")
 	}
+	if c.Restore.Grace < 10*time.Second {
+		return errors.New("restore.grace must be at least 10s")
+	}
+	if c.Restore.MaxAge <= 0 {
+		return errors.New("restore.max_age must be positive")
+	}
+	for _, a := range c.Restore.Allow {
+		if a != "shutdown" && a != "sleep" {
+			return fmt.Errorf("restore.allow: want shutdown or sleep, got %q", a)
+		}
+	}
+	for _, a := range c.API.Listen {
+		if _, port, err := net.SplitHostPort(a); err != nil || port == "" {
+			return fmt.Errorf("api.listen: want host:port, got %q", a)
+		}
+	}
 	return nil
+}
+
+// LoopbackAddr reports whether host:port is reachable from this machine
+// only. Names don't count, not even localhost: they could resolve to anything.
+func LoopbackAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(addr)
+	ip := net.ParseIP(host)
+	return err == nil && ip != nil && ip.IsLoopback()
 }
 
 // PresenceConfig maps the file config to the state machine's config.

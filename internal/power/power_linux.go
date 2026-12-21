@@ -2,7 +2,9 @@ package power
 
 import (
 	"context"
+	"errors"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -42,6 +44,26 @@ func shuttingDown() bool {
 
 // WentDownAt: shuttingDown knows at the time.
 func WentDownAt(time.Time) bool { return false }
+
+// RanAfter reports whether the journal has entries from between last and the
+// boot, with some margin: then the machine outlived the daemon.
+func RanAfter(last, boot time.Time) bool {
+	from, to := last.Add(2*time.Minute), boot.Add(-time.Minute)
+	if !from.Before(to) {
+		return false
+	}
+	journalctl, err := tool("journalctl")
+	if err != nil {
+		return true // can't tell: assume the worst
+	}
+	at := func(t time.Time) string { return "@" + strconv.FormatInt(t.Unix(), 10) }
+	out, err := run(journalctl, "-q", "-n1", "-o", "cat", "--since", at(from), "--until", at(to))
+	var none *exec.ExitError // some versions exit 1 without entries
+	if err != nil && !errors.As(err, &none) {
+		return true
+	}
+	return len(out) > 0
+}
 
 // WokeFrom can't tell hibernation from suspend here.
 func WokeFrom(time.Time) Sleep { return Suspended }

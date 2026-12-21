@@ -93,7 +93,11 @@ func printStatus(s presence.Status, m *metrics.Sample, leases []workload.Lease) 
 		}
 	}
 	for _, l := range leases {
-		row("workload", fmt.Sprintf("%s (pid %d, until %s)", bold(l.Tag), l.PID, l.Expires.Local().Format("Jan 2 15:04")))
+		where := fmt.Sprintf("pid %d", l.PID)
+		if l.PID == 0 {
+			where = "no local process"
+		}
+		row("workload", fmt.Sprintf("%s (%s, until %s)", bold(l.Tag), where, l.Expires.Local().Format("Jan 2 15:04")))
 	}
 }
 
