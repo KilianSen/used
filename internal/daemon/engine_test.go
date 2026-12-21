@@ -180,3 +180,28 @@ func TestEngineOverrideReachesLaterAgents(t *testing.T) {
 		t.Fatalf("sticky release not applied to new agent: %+v", s.Status.Sessions)
 	}
 }
+
+// On Linux the desktop tells idle time and the system probe sees the devices.
+func TestEngineInputOnlyIfBothSawIt(t *testing.T) {
+	c := pcfg
+	c.FilterMotion = true
+	bump := &sense.Input{MotionSeconds: 1, ActiveSeconds: 1}
+	for name, x := range map[string]struct {
+		deviceIdle time.Duration
+		want       presence.State
+	}{
+		"a bump both saw":                 {0, presence.Unused},
+		"typing through a virtual device": {30 * time.Second, presence.Active},
+	} {
+		e, now := newTestEngine(t)
+		e.WithAgents(c, func(string) string { return "" })
+		p := e.probe.(*fakeProbe) //nolint:forcetypeassert // newTestEngine made it
+		gen, _ := e.AgentConnect(osession.Info{ID: "1"})
+		*now = now.Add(5 * time.Second)
+		e.AgentReading("1", gen, sense.Reading{Source: sense.SourceCompositor})
+		p.r = sense.Reading{Source: sense.SourceHID, Idle: x.deviceIdle, Input: bump, Locked: true}
+		if s := e.Tick(); s.Status.State != x.want {
+			t.Errorf("%s: %s %v", name, s.Status.State, s.Status.Reasons)
+		}
+	}
+}

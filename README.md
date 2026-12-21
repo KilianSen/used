@@ -92,7 +92,7 @@ api $USED_API/v1/restore -d '{"at":"2026-12-21T02:00:00Z"}'
 ```
 
 Whoever is logged in gets a warning first (`restore.grace`, 60 s); any input
-cancels it. People on SSH aren't seen. Details: DESIGN.md §6.9.
+cancels it. Details: DESIGN.md §6.9.
 
 Update: `used update` (or `used update --check`). It fetches the latest
 release, verifies its checksum, swaps the binary (the system one for a

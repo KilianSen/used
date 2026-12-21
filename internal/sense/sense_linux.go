@@ -29,19 +29,51 @@ type linuxProbe struct {
 	user   *dbus.Conn
 	x      *xgb.Conn
 	xroot  xproto.Window
+
+	in      rhythm
+	windows *xwindows // X11 only
+	front   foreground
+	around  surroundings
+}
+
+// surroundings are the signs that don't depend on a login session: both
+// probes read them.
+type surroundings struct {
+	typing  terminals
+	screen  screen
+	camera  cameras
+	devices arrivals
+	radio   arrivals
+}
+
+func newSurroundings(bus *dbus.Conn) surroundings {
+	return surroundings{
+		devices: arrivals{kind: KindDevice, list: usbDevices},
+		radio:   arrivals{kind: KindBluetooth, list: (&bluetooth{bus: bus}).list},
+	}
+}
+
+func (s *surroundings) read(bus *dbus.Conn, r *Reading) {
+	r.Terminal, r.Shell = s.typing.read(r.At)
+	s.screen.read(bus, r.At, r)
+	r.Evidence = append(r.Evidence, s.camera.evidence(r.At)...)
+	r.Evidence = append(r.Evidence, s.devices.evidence(r.At)...)
+	r.Evidence = append(r.Evidence, s.radio.evidence(r.At)...)
 }
 
 func newProbe(o Options) (Probe, error) {
 	p := &linuxProbe{}
 	if o.RawInput {
-		p.raw, _ = startEvdev() // falls back silently; `used explain` shows the source
+		p.raw, _ = startEvdev(&p.in) // falls back silently; `used explain` shows the source
 	}
 	p.system, _ = dbus.ConnectSystemBus()
 	p.user, _ = dbus.ConnectSessionBus()
+	p.around = newSurroundings(p.system)
 	if os.Getenv("DISPLAY") != "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		// On Wayland, DISPLAY points at Xwayland, which only sees X clients' input.
 		if x, err := xgb.NewConn(); err == nil && screensaver.Init(x) == nil {
 			p.x, p.xroot = x, xproto.Setup(x).DefaultScreen(x).Root
+			p.windows, _ = newXWindows(p.x, p.xroot)
 		}
 	}
 	return p, nil
@@ -54,8 +86,7 @@ func (p *linuxProbe) Read() (Reading, error) {
 	r.Remote = s.remote
 
 	switch {
-	case p.raw.usable() && p.raw.seen():
-		r.Idle, r.Source = p.raw.idle(), SourceHID
+	case p.raw.read(&r):
 	case p.mutterIdle(&r.Idle):
 		r.Source = SourceCompositor
 	case p.x11Idle(&r.Idle):
@@ -67,6 +98,10 @@ func (p *linuxProbe) Read() (Reading, error) {
 		}
 	}
 	r.Evidence = append(logindInhibitors(p.system), p.audio.evidence()...)
+	if !r.Locked {
+		r.Evidence = append(r.Evidence, p.foregroundEvidence(r.At)...)
+	}
+	p.around.read(p.system, &r)
 	return r, nil
 }
 

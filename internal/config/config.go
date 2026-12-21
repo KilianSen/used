@@ -39,6 +39,8 @@ type Config struct {
 		EvidenceHold     time.Duration      `toml:"evidence_hold"`
 		LockIsUnused     bool               `toml:"lock_is_unused"`
 		CountRemoteInput bool               `toml:"count_remote_input"`
+		CountSSHInput    bool               `toml:"count_ssh_input"`
+		FilterMotion     bool               `toml:"filter_motion"`
 		LinuxRawInput    bool               `toml:"linux_raw_input"`
 		LogonIsInput     string             `toml:"logon_is_input"` // system daemon on Windows: auto | always | never
 		Signals          map[string]float64 `toml:"signals"`        // evidence kind → weight, 0 disables
@@ -83,13 +85,16 @@ func Default(preset string) (Config, error) {
 	p.Preset = preset
 	p.IdleAfter, p.UnusedAfter, p.PresentMax = 2*time.Minute, 10*time.Minute, 45*time.Minute
 	p.EvidenceHold = 30 * time.Second
-	p.LockIsUnused = true
+	p.LockIsUnused, p.FilterMotion = true, true
 	p.LogonIsInput = "auto"
 	p.Signals = map[string]float64{
 		sense.KindFullscreen: 1.0,
 		sense.KindCamera:     1.0,
 		sense.KindAudio:      0.7,
 		sense.KindAssertion:  0.6,
+		sense.KindDevice:     0.3,
+		sense.KindBluetooth:  0.3,
+		sense.KindForeground: 0, // a busy app in front proves little; lenient counts it
 	}
 	c.Workloads.MaxTTL = 24 * time.Hour
 	c.Report.Heartbeat = time.Minute
@@ -105,6 +110,7 @@ func Default(preset string) (Config, error) {
 	case "lenient":
 		p.PresentMax = 2 * time.Hour
 		p.Unattributed = 0.5
+		p.Signals[sense.KindForeground] = 0.4
 	default:
 		return c, fmt.Errorf("unknown preset %q (strict, balanced, lenient)", preset)
 	}
@@ -195,7 +201,8 @@ func (c Config) PresenceConfig() presence.Config {
 	return presence.Config{
 		IdleAfter: p.IdleAfter, UnusedAfter: p.UnusedAfter, PresentMax: p.PresentMax,
 		EvidenceHold: p.EvidenceHold, LockIsUnused: p.LockIsUnused,
-		CountRemoteInput: p.CountRemoteInput, Weights: p.Signals, Unattributed: p.Unattributed,
+		CountRemoteInput: p.CountRemoteInput, CountSSHInput: p.CountSSHInput, FilterMotion: p.FilterMotion,
+		Weights: p.Signals, Unattributed: p.Unattributed,
 	}
 }
 
