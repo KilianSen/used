@@ -129,7 +129,7 @@ func Open(o Options) (*Log, error) {
 	now, path := o.Now.Round(0), o.Path
 	l.path, l.alive, l.write = path, path+".alive", o.Write
 	if b, err := os.ReadFile(path); err == nil {
-		for _, line := range bytes.Split(b, []byte("\n")) {
+		for line := range bytes.SplitSeq(b, []byte("\n")) {
 			var t Transition
 			if len(bytes.TrimSpace(line)) > 0 && json.Unmarshal(line, &t) == nil {
 				l.items = append(l.items, t)

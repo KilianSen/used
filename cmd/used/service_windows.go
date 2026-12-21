@@ -49,7 +49,7 @@ func (h *handler) Execute(_ []string, req <-chan svc.ChangeRequest, status chan<
 				} else {
 					cancel(nil)
 				}
-				<-done
+				<-done //nolint:errcheck // stopping anyway
 				return false, 0
 			}
 		}

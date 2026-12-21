@@ -80,9 +80,8 @@ type Daemon struct {
 
 	token      string // system daemon: API token (see access.go)
 	agentsMu   sync.Mutex
-	agentConns map[*agentConn]bool  // connected agents (system daemon)
-	spawnLast  map[string]time.Time // Windows: when we last started an agent per session
-	spawnOff   bool
+	agentConns map[*agentConn]bool // connected agents (system daemon)
+	spawn      spawner
 
 	// Restore (restore.go). Only New sets powerDo: a test can't shut the
 	// machine down by accident.
@@ -336,6 +335,7 @@ func (d *Daemon) step() {
 				d.hist.AmendSleep(snap.SuspendedAt, history.Off, "powered_off")
 			case power.Hibernated:
 				d.hist.AmendSleep(snap.SuspendedAt, history.Hibernated, "hibernated")
+			case power.Suspended: // as recorded
 			}
 		})
 	case !snap.SuspendedAt.IsZero():

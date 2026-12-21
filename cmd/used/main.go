@@ -71,8 +71,7 @@ func main() {
 		err = cmd.run(cfg, os.Args[2:])
 	}
 	if err != nil {
-		var exit exitCode
-		if errors.As(err, &exit) {
+		if exit, ok := errors.AsType[exitCode](err); ok {
 			os.Exit(int(exit))
 		}
 		fmt.Fprintln(os.Stderr, "used:", err)

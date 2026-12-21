@@ -84,8 +84,9 @@ func Rank(s State) int {
 		return 2
 	case Present:
 		return 1
+	default:
+		return 0
 	}
-	return 0
 }
 
 // How much we trust each input source.

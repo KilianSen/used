@@ -33,7 +33,7 @@ import (
 // token left readable by an older version.
 func loadToken() (string, error) {
 	path := config.TokenPath()
-	tok := ""
+	var tok string
 	if b, err := os.ReadFile(path); err == nil && len(strings.TrimSpace(string(b))) >= 32 {
 		tok = strings.TrimSpace(string(b))
 	} else {

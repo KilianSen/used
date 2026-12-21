@@ -109,7 +109,7 @@ func Create(path, name string, scopes []Scope, now time.Time) (secret string, er
 			return nil, fmt.Errorf("a token named %q already exists; revoke it first or pick another name", name)
 		}
 		return append(recs, record{
-			Token:  Token{Name: name, Scopes: scopes, Created: now.UTC().Truncate(time.Second)},
+			Name: name, Scopes: scopes, Created: now.UTC().Truncate(time.Second),
 			SHA256: hex.EncodeToString(sum[:]),
 		}), nil
 	})

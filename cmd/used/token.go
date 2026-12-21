@@ -16,7 +16,7 @@ import (
 	"github.com/KilianSen/used/internal/sysdir"
 )
 
-const tokenUsage = "usage: used token create NAME --scope read,workloads,restore | list | revoke NAME"
+const tokenUsage = "usage: used token create NAME --scope read,workloads,restore | list | revoke NAME" //nolint:gosec // help text, no credentials
 
 // cmdToken manages the tokens for the system daemon's TCP listener. It works
 // on the file directly (admins only), so the daemon needn't be running.

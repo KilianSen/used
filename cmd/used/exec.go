@@ -46,7 +46,7 @@ func cmdExec(cfg config.Config, args []string) error {
 		}
 		fmt.Fprintln(os.Stderr, "used: warning:", err, "— running unregistered")
 	} else {
-		defer c.delete("/v1/workloads/" + lease.ID)
+		defer func() { _ = c.delete("/v1/workloads/" + lease.ID) }() // else it ends with this process
 	}
 
 	cmd := exec.Command(argv[0], argv[1:]...)
@@ -67,8 +67,7 @@ func cmdExec(cfg config.Config, args []string) error {
 	signal.Stop(sigs)
 	time.Sleep(200 * time.Millisecond) // let the daemon attribute trailing children before the lease ends
 
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 		code := ee.ExitCode()
 		if code < 0 {
 			code = 1

@@ -20,6 +20,9 @@ type Config struct {
 	Events  []string `toml:"events"` // empty = all that have a message
 }
 
+// showTimeout: a helper that hangs must not hold up later notifications.
+const showTimeout = 30 * time.Second //nolint:unused // Linux asks D-Bus instead
+
 // Show displays one notification with the platform backend.
 func Show(title, body string) error { return show(title, body) }
 

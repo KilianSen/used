@@ -31,7 +31,7 @@ func TestAgentStreamTwoWay(t *testing.T) {
 
 	pr, pw := io.Pipe()
 	defer pw.Close()
-	req, _ := http.NewRequest("POST", srv.URL+"/v1/agent", pr)
+	req, _ := http.NewRequest(http.MethodPost, srv.URL+"/v1/agent", pr)
 	req.Header.Set(VersionHeader, Version)
 	go func() {
 		enc := json.NewEncoder(pw)

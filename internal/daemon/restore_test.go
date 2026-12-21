@@ -48,9 +48,13 @@ var (
 	wake  = 65 * time.Minute // 5 min before it came up: the wake packet
 )
 
+func probeOf(d *Daemon) *fakeProbe {
+	return d.engine.probe.(*fakeProbe) //nolint:forcetypeassert // systemDaemon made it
+}
+
 // someoneTypes makes the next tick see fresh input.
 func someoneTypes(d *Daemon) {
-	p := d.engine.probe.(*fakeProbe)
+	p := probeOf(d)
 	*p.now = p.now.Add(time.Second)
 	p.r = sense.Reading{Source: sense.SourceHID}
 }
@@ -336,7 +340,7 @@ func TestListenRemote(t *testing.T) {
 	time.Sleep(50 * time.Millisecond)
 	cancel()
 	select {
-	case <-done:
+	case <-done: //nolint:errcheck // any end will do
 	case <-time.After(5 * time.Second):
 		t.Fatal("the listener outlived its context")
 	}
@@ -348,7 +352,7 @@ func TestRestoreStoppedByIgnoredInput(t *testing.T) {
 	for name, prep := range map[string]func(*Daemon){
 		"remote session": func(d *Daemon) {
 			someoneTypes(d)
-			d.engine.probe.(*fakeProbe).r.Remote = true
+			probeOf(d).r.Remote = true
 		},
 		"sticky release": func(d *Daemon) {
 			_ = d.engine.SetOverride("release", 0, true)

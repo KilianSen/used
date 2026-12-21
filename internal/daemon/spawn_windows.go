@@ -24,28 +24,34 @@ const spawnRetry = 30 * time.Second
 // wait this long before starting new ones, so sessions don't get two.
 const spawnGrace = 10 * time.Second
 
+// spawner is what spawnAgents remembers.
+type spawner struct {
+	last map[string]time.Time // when we last started an agent per session
+	off  bool
+}
+
 func (d *Daemon) spawnAgents() {
-	if d.spawnOff {
+	if d.spawn.off {
 		return
 	}
-	if d.spawnLast == nil {
+	if d.spawn.last == nil {
 		// First run after (re)start: give agents from before the restart
 		// spawnGrace to reconnect before starting new ones.
-		d.spawnLast = map[string]time.Time{}
+		d.spawn.last = map[string]time.Time{}
 		for _, s := range osession.List() {
-			d.spawnLast[s.ID] = time.Now().Add(spawnGrace - spawnRetry)
+			d.spawn.last[s.ID] = time.Now().Add(spawnGrace - spawnRetry)
 		}
 		return
 	}
 	for _, s := range osession.List() {
-		if d.engine.HasAgent(s.ID) || time.Since(d.spawnLast[s.ID]) < spawnRetry {
+		if d.engine.HasAgent(s.ID) || time.Since(d.spawn.last[s.ID]) < spawnRetry {
 			continue
 		}
-		d.spawnLast[s.ID] = time.Now()
+		d.spawn.last[s.ID] = time.Now()
 		err := startAgent(s.ID)
 		switch {
 		case errors.Is(err, windows.ERROR_PRIVILEGE_NOT_HELD): // only LocalSystem may do this
-			d.spawnOff = true
+			d.spawn.off = true
 			d.log.Info("not running as LocalSystem: not starting session agents (run `used agent` in each session by hand)")
 			return
 		case err != nil:

@@ -148,7 +148,7 @@ func ClientConfig(fingerprint string) *tls.Config {
 	want := []byte(strings.ToLower(strings.ReplaceAll(strings.TrimSpace(fingerprint), ":", "")))
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS12,
-		InsecureSkipVerify: true, // replaced by the check below
+		InsecureSkipVerify: true, //nolint:gosec // replaced by the check below
 		// Not VerifyPeerCertificate: that one is skipped on resumed sessions.
 		VerifyConnection: func(cs tls.ConnectionState) error {
 			if len(cs.PeerCertificates) == 0 {

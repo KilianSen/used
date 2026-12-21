@@ -415,6 +415,7 @@ func (d *Daemon) warnRestore(st RestoreStatus) {
 		does, was = "shuts down", "off"
 	case power.ActHibernate:
 		does, was = "hibernates", "hibernated"
+	case power.ActSleep:
 	}
 	body := fmt.Sprintf("It was %s before a job woke it. Any input keeps it on.", was)
 	if st.Reason != "" {

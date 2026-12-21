@@ -1,6 +1,7 @@
 package sysdir
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -38,7 +39,7 @@ func TestCheckRejectsUserOwnedDir(t *testing.T) {
 	if isRoot() {
 		t.Skip("an admin owns the temp dir")
 	}
-	if _, ok := err.(*Insecure); !ok {
+	if _, ok := errors.AsType[*Insecure](err); !ok {
 		t.Fatalf("want Insecure, got %v", err)
 	}
 	t.Log(err)

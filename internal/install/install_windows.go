@@ -1,6 +1,7 @@
 package install
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -61,7 +62,7 @@ func uninstall() (string, error) {
 		return "", err
 	}
 	defer k.Close()
-	if err := k.DeleteValue(valueName); err != nil && err != registry.ErrNotExist {
+	if err := k.DeleteValue(valueName); err != nil && !errors.Is(err, registry.ErrNotExist) {
 		return "", err
 	}
 	return `removed autostart HKCU\` + runKey + `\` + valueName, nil

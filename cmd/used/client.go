@@ -188,7 +188,7 @@ func (c *client) sendBody(method, path string, body io.Reader, header ...string)
 		if buf != nil {
 			b = bytes.NewReader(buf)
 		}
-		req, err := http.NewRequest(method, t.base+path, b)
+		req, err := http.NewRequestWithContext(context.Background(), method, t.base+path, b)
 		if err != nil {
 			return nil, err
 		}
@@ -199,8 +199,7 @@ func (c *client) sendBody(method, path string, body io.Reader, header ...string)
 			req.Header.Set(header[i], header[i+1])
 		}
 		resp, err = t.http.Do(req)
-		var de dialErr
-		if errors.As(err, &de) {
+		if de, ok := errors.AsType[dialErr](err); ok {
 			if !isNotRunning(de.err) {
 				refused = de.err // an endpoint we didn't trust
 			}
@@ -213,7 +212,7 @@ func (c *client) sendBody(method, path string, body io.Reader, header ...string)
 	}
 	if resp == nil {
 		if refused != nil {
-			return nil, fmt.Errorf("%w (%v)", errNoDaemon, refused)
+			return nil, fmt.Errorf("%w (%w)", errNoDaemon, refused)
 		}
 		return nil, errNoDaemon
 	}

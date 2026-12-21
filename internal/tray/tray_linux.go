@@ -160,7 +160,7 @@ func (m *menu) EventGroup(events []struct {
 	Time  uint32
 }) ([]int32, *dbus.Error) {
 	for _, e := range events {
-		m.Event(e.ID, e.Event, e.Data, e.Time)
+		_ = m.Event(e.ID, e.Event, e.Data, e.Time)
 	}
 	return []int32{}, nil
 }
@@ -210,8 +210,8 @@ func run(ctx context.Context, first Menu, updates <-chan Menu, onClick func(id s
 	if _, err := prop.Export(conn, menuPath, menuProps); err != nil {
 		return err
 	}
-	conn.Export(introspect.Introspectable(sniXML), sniPath, introspectIf)
-	conn.Export(introspect.Introspectable(menuXML), menuPath, introspectIf)
+	_ = conn.Export(introspect.Introspectable(sniXML), sniPath, introspectIf)
+	_ = conn.Export(introspect.Introspectable(menuXML), menuPath, introspectIf)
 
 	name := fmt.Sprintf("org.kde.StatusNotifierItem-%d-1", os.Getpid())
 	if _, err := conn.RequestName(name, dbus.NameFlagDoNotQueue); err != nil {
@@ -258,15 +258,15 @@ func run(ctx context.Context, first Menu, updates <-chan Menu, onClick func(id s
 			}
 			sp.SetMust(sniIface, "IconPixmap", pixmaps(u.Icon))
 			sp.SetMust(sniIface, "ToolTip", tip(u.Tooltip))
-			conn.Emit(sniPath, sniIface+".NewIcon")
-			conn.Emit(sniPath, sniIface+".NewToolTip")
+			_ = conn.Emit(sniPath, sniIface+".NewIcon")
+			_ = conn.Emit(sniPath, sniIface+".NewToolTip")
 
 			m.mu.Lock()
 			m.items = u.Items
 			m.rev++
 			rev := m.rev
 			m.mu.Unlock()
-			conn.Emit(menuPath, menuIface+".LayoutUpdated", rev, int32(0))
+			_ = conn.Emit(menuPath, menuIface+".LayoutUpdated", rev, int32(0))
 		}
 	}
 }

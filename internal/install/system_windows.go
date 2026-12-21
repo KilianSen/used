@@ -98,11 +98,12 @@ func installSystem(exe string) (string, error) {
 }
 
 func syscallQuote(exe string, args []string) string {
-	s := windows.EscapeArg(exe)
+	var s strings.Builder
+	s.WriteString(windows.EscapeArg(exe))
 	for _, a := range args {
-		s += " " + windows.EscapeArg(a)
+		s.WriteString(" " + windows.EscapeArg(a))
 	}
-	return s
+	return s.String()
 }
 
 func uninstallSystem() (string, error) {
@@ -124,11 +125,11 @@ func uninstallSystem() (string, error) {
 	// Deletion completes once every handle is closed (services.msc may hold
 	// one): wait, so an immediate reinstall doesn't hit "marked for deletion".
 	for range 40 {
-		if t, err := m.OpenService(serviceName); err != nil {
+		t, err := m.OpenService(serviceName)
+		if err != nil {
 			break
-		} else {
-			t.Close()
 		}
+		t.Close()
 		time.Sleep(250 * time.Millisecond)
 	}
 	n := stopAgents(systemBinary())

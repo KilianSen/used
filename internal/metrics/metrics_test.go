@@ -9,7 +9,7 @@ func TestAbsolute(t *testing.T) {
 	c := &Collector{absolute: true}
 	s := Sample{MemTotal: 1000, Capacity: Capacity{CPUThreads: 8}}
 	s.Total = Bucket{CPU: 50, MemUsed: 0.6}
-	s.Workload = Workload{Bucket: Bucket{CPU: 25, MemUsed: 0.2}, ByTag: map[string]Bucket{"job": {CPU: 25, MemUsed: 0.2}}}
+	s.Workload = Workload{CPU: 25, MemUsed: 0.2, ByTag: map[string]Bucket{"job": {CPU: 25, MemUsed: 0.2}}}
 	s.User = Bucket{CPU: 25, MemUsed: 0.4}
 	c.addAbsolute(&s, 600, []GPU{{MemUsed: 300, MemTotal: 1000}})
 

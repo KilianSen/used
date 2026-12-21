@@ -1,13 +1,9 @@
 package power
 
 import (
-	"context"
-	"errors"
 	"fmt"
-	"os/exec"
 	"regexp"
 	"strings"
-	"time"
 	"unicode"
 )
 
@@ -61,29 +57,6 @@ func cleanReason(s string) string {
 		s = string(r[:200])
 	}
 	return strings.TrimSpace(s)
-}
-
-const runTimeout = 20 * time.Second
-
-// run runs a tool given by absolute path (we are root: no $PATH lookup) and
-// returns its output, with what it complained about in the error.
-func run(path string, args ...string) ([]byte, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), runTimeout)
-	defer cancel()
-	out, err := exec.CommandContext(ctx, path, args...).Output()
-	if err == nil {
-		return out, nil
-	}
-	if ctx.Err() != nil {
-		return nil, fmt.Errorf("%s: no answer after %v", path, runTimeout)
-	}
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
-		if msg := strings.TrimSpace(string(ee.Stderr)); msg != "" {
-			return nil, fmt.Errorf("%s: %s", path, msg)
-		}
-	}
-	return nil, fmt.Errorf("%s: %w", path, err)
 }
 
 // sleepAssertions reads who forbids sleep from `pmset -g assertions`

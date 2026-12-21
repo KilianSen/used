@@ -51,7 +51,7 @@ func (d *Daemon) listenRemote(ctx context.Context, h http.Handler, addr string) 
 		fingerprint = fp
 		srv.TLSConfig = &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}
 	}
-	ln, err := net.Listen("tcp", addr)
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", addr)
 	if err != nil {
 		return err
 	}

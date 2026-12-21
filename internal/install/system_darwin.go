@@ -73,8 +73,7 @@ func uninstallSystem() (string, error) {
 	return "removed LaunchDaemon " + systemPlist + " and LaunchAgent " + agentPlist, nil
 }
 
-func startSystem() error { return run("launchctl", "bootstrap", "system", systemPlist) }
-func stopSystem() error  { bootout("system/" + label); return nil }
+func stopSystem() error { bootout("system/" + label); return nil }
 
 // restartSystem: kickstart -k restarts the loaded job in place; bootout +
 // bootstrap races launchd tearing the old job down ("Bootstrap failed: 5").

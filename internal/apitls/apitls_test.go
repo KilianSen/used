@@ -133,7 +133,7 @@ func TestPinningOnResumption(t *testing.T) {
 		cfg := ClientConfig(pin)
 		cfg.ServerName = "localhost"
 		cfg.ClientSessionCache = cache
-		cfg.MaxVersion = tls.VersionTLS12 // the ticket comes with the handshake
+		cfg.MaxVersion = tls.VersionTLS12 //nolint:gosec // the ticket comes with the handshake
 		c, err := net.Dial("tcp", s.Listener.Addr().String())
 		if err != nil {
 			t.Fatal(err)
@@ -144,15 +144,16 @@ func TestPinningOnResumption(t *testing.T) {
 			resumed = cs.DidResume
 			return verify(cs)
 		}
-		return resumed, tls.Client(c, cfg).Handshake()
+		err = tls.Client(c, cfg).Handshake()
+		return resumed, err
 	}
 	if _, err := dial(fp); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := dial(fp); err != nil {
-		t.Fatal(err)
+	if resumed, err := dial(fp); err != nil || !resumed {
+		t.Fatalf("the second connection must resume, or this tests nothing: resumed %v, %v", resumed, err)
 	}
-	if _, err := dial(strings.Repeat("0", 64)); err == nil {
-		t.Error("a resumed session skipped the pin")
+	if resumed, err := dial(strings.Repeat("0", 64)); err == nil || !resumed {
+		t.Errorf("wrong pin on a resumed session: resumed %v, %v", resumed, err)
 	}
 }

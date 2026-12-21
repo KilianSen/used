@@ -145,7 +145,7 @@ func (a *agentState) stream(ctx context.Context, c *client) (connected bool, err
 		case <-ctx.Done():
 			_ = enc.Encode(daemon.AgentMsg{Bye: true})
 			pw.Close()
-			<-done
+			<-done //nolint:errcheck // over either way
 			return false, nil
 		case err := <-done:
 			return false, err

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // IsPipe reports whether path names a Windows named pipe.
@@ -26,7 +27,7 @@ func Listen(path string, shared bool) (net.Listener, error) {
 	if len(path) > 103 { // sun_path limit on macOS (Linux: 107)
 		return nil, fmt.Errorf("socket path too long (%d bytes, max 103): %s", len(path), path)
 	}
-	if c, err := net.Dial("unix", path); err == nil {
+	if c, err := (&net.Dialer{Timeout: 5 * time.Second}).DialContext(context.Background(), "unix", path); err == nil {
 		c.Close()
 		return nil, fmt.Errorf("another used daemon is already listening on %s", path)
 	}
@@ -38,7 +39,7 @@ func Listen(path string, shared bool) (net.Listener, error) {
 	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	ln, err := net.Listen("unix", path)
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "unix", path)
 	if err != nil {
 		return nil, err
 	}
