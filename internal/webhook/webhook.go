@@ -10,6 +10,7 @@ import (
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"log/slog"
 	"math/rand/v2"
@@ -137,6 +138,10 @@ func (q *queue) pop() (bus.Msg, bool) {
 	return m, true
 }
 
+// errRejected: the endpoint refuses this event itself, so sending it again
+// can't help and would block the events behind it.
+var errRejected = errors.New("event rejected")
+
 func (s *Sender) deliver(ctx context.Context, m bus.Msg) {
 	backoff := time.Second
 	for attempt := 1; ; attempt++ {
@@ -145,6 +150,10 @@ func (s *Sender) deliver(ctx context.Context, m bus.Msg) {
 			return
 		}
 		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, errRejected) {
+			s.log.Error("endpoint rejected the event, dropped it", "event", m.Type, "id", m.ID, "err", err)
 			return
 		}
 		wait := backoff + rand.N(backoff/2+1) //nolint:gosec // jitter
@@ -178,6 +187,12 @@ func (s *Sender) post(ctx context.Context, m bus.Msg) error {
 		return err
 	}
 	resp.Body.Close()
+	switch resp.StatusCode {
+	// Only what is about the event. Others (401, 404, …) can be a
+	// misconfiguration that someone fixes, so those are retried.
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return fmt.Errorf("%w: status %s", errRejected, resp.Status)
+	}
 	if resp.StatusCode >= 300 {
 		return fmt.Errorf("status %s", resp.Status)
 	}
