@@ -46,6 +46,11 @@ const (
 	// EnoughDays of watched time are needed before a forecast is worth much:
 	// each weekday seen twice.
 	EnoughDays = 14
+
+	// motionOnly is how long nobody had been there when presence gave up on
+	// a mouse that only moved: 30 min of it, and a minute until the last key
+	// or click no longer counted.
+	motionOnly = 31 * time.Minute
 )
 
 type kind int
@@ -198,6 +203,9 @@ func classify(t history.Transition) kind {
 	return skip
 }
 
+// jitter reports that the use before t ended with a mouse moving by itself.
+func jitter(t history.Transition) bool { return slices.Contains(t.Reasons, "motion_only") }
+
 // note reports an entry that isn't a change of state (ignored input).
 func note(t history.Transition) bool { return t.From == t.To }
 
@@ -212,6 +220,17 @@ func segments(ts []history.Transition, now time.Time) []segment {
 			continue // the stretch goes on, whatever it was
 		}
 		k := classify(t)
+		if n := len(out); n > 0 && jitter(t) && out[n-1].kind == used {
+			// Not someone, but it hid whether anyone was there: skip it.
+			if cut := t.At.Add(-motionOnly); cut.After(out[n-1].from) {
+				out[n-1].to = cut
+				out = append(out, segment{from: cut, kind: skip})
+			} else if n > 1 && out[n-2].kind == skip {
+				out = out[:n-1]
+			} else {
+				out[n-1].kind = skip
+			}
+		}
 		if n := len(out); n > 0 {
 			out[n-1].to = t.At
 			if out[n-1].kind == k {
@@ -229,7 +248,8 @@ func segments(ts []history.Transition, now time.Time) []segment {
 // pauses finds the breaks that began before now.
 func pauses(ts []history.Transition, now time.Time, idleAfter time.Duration) []pause {
 	var out []pause
-	var start time.Time // zero: nobody is on a break we saw begin
+	var start time.Time          // zero: nobody is on a break we saw begin
+	var active, before time.Time // when the current use began, and the start of the break it ended
 	end := func(at time.Time, back bool) {
 		if !start.IsZero() && at.After(start) {
 			out = append(out, pause{start, at.Sub(start), back})
@@ -245,10 +265,19 @@ func pauses(ts []history.Transition, now time.Time, idleAfter time.Duration) []p
 		case classify(t) == skip:
 			end(t.At, false)
 		case t.To == presence.Active:
+			active, before = t.At, start
 			end(t.At, true)
+		case t.From == presence.Active && jitter(t):
+			start = t.At.Add(-motionOnly)
+			if !start.After(active) { // nobody had come back: the break goes on
+				start = before
+				if n := len(out); n > 0 && !before.IsZero() && out[n-1].start.Equal(before) {
+					out = out[:n-1]
+				}
+			}
 		case t.From == presence.Active:
 			start = t.At
-			if slices.Contains(t.Reasons, "recent_input") || slices.Contains(t.Reasons, "idle") {
+			if slices.ContainsFunc(t.Reasons, func(r string) bool { return r == "recent_input" || r == "ssh_input" || r == "idle" }) {
 				start = t.At.Add(-idleAfter)
 			}
 		}

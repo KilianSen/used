@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -208,6 +209,67 @@ func TestPauses(t *testing.T) {
 		{day(0, 4), time.Hour, false},
 	}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// A break after typing over SSH begins at the last input, like any other.
+func TestPauseAfterSSH(t *testing.T) {
+	p := newPerson(0)
+	p.to(day(0, 1), presence.Active, "ssh_input")
+	p.to(day(0, 2), presence.Present, "ssh_input")
+	p.to(day(0, 3), presence.Active, "input")
+	want := pause{day(0, 2).Add(-idleAfter), time.Hour + idleAfter, true}
+	if got := pauses(p.ts, day(0, 3.5), idleAfter); len(got) != 1 || got[0] != want {
+		t.Errorf("got %v, want %v", got, want)
+	}
+}
+
+// A mouse that moves by itself is nobody.
+func TestJitterIsNoUse(t *testing.T) {
+	p := newPerson(0)
+	p.to(day(0, 1), presence.Active, "input")
+	p.to(day(0, 2), presence.Unused, "locked")
+	p.to(day(0, 3), presence.Active, "input") // the mouse
+	p.to(day(0, 3.5), presence.Unused, "motion_only")
+	p.to(day(0, 5), presence.Active, "input") // someone, then the mouse
+	p.to(day(0, 7), presence.Unused, "motion_only")
+	p.to(day(0, 8), presence.Active, "input")
+	left := day(0, 7).Add(-motionOnly)
+
+	segs := []segment{
+		{day(0, 0), day(0, 1), unused},
+		{day(0, 1), day(0, 2), used},
+		{day(0, 2), day(0, 3), unused},
+		{day(0, 3), day(0, 3.5), skip},
+		{day(0, 3.5), day(0, 5), unused},
+		{day(0, 5), left, used},
+		{left, day(0, 7), skip},
+		{day(0, 7), day(0, 8), unused},
+		{day(0, 8), day(0, 9), used},
+	}
+	if got := segments(p.ts, day(0, 9)); !slices.Equal(got, segs) {
+		t.Errorf("segments: got %v, want %v", got, segs)
+	}
+	breaks := []pause{
+		{day(0, 2), 3 * time.Hour, true}, // the mouse didn't end it
+		{left, time.Hour + motionOnly, true},
+	}
+	if got := pauses(p.ts, day(0, 9), idleAfter); !slices.Equal(got, breaks) {
+		t.Errorf("breaks: got %v, want %v", got, breaks)
+	}
+}
+
+// Entries at the same moment leave no break to take back.
+func TestJitterAfterEmptyBreak(t *testing.T) {
+	p := newPerson(0)
+	p.to(day(0, 1), presence.Active, "input")
+	p.to(day(0, 2), presence.Unused, "locked")
+	p.to(day(0, 2), presence.Active, "input")
+	p.to(day(0, 2.5), presence.Unused, "motion_only")
+	p.to(day(0, 3), presence.Active, "input")
+	want := pause{day(0, 2), time.Hour, true}
+	if got := pauses(p.ts, day(0, 4), idleAfter); len(got) != 1 || got[0] != want {
 		t.Errorf("got %v, want %v", got, want)
 	}
 }
