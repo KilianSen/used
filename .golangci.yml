@@ -27,7 +27,7 @@ linters:
   settings:
     exhaustive:
       default-signifies-exhaustive: true
-      ignore-types: ^golang\.org/x/sys/windows/svc\.Cmd$
+      ignore-types: ['^golang\.org/x/sys/windows/svc\.Cmd$']
     gocritic:
       disabled-checks: [ifElseChain]
     gosec:
