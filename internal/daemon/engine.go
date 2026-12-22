@@ -48,6 +48,18 @@ type Snapshot struct {
 	ResumedAt     time.Time      `json:"-"`
 	SuspendedFrom presence.State `json:"-"`
 	Asleep        bool           `json:"-"`
+	// Sources is what each source read this tick and what its state machine
+	// made of it: the probe first, then the agents. For the recorder.
+	Sources []Source `json:"-"`
+}
+
+// Source is one source's part of a tick.
+type Source struct {
+	Session  string // "" = the probe
+	UserHash string
+	Reading  sense.Reading // after workload filtering
+	Filtered []string      // kinds of evidence workloads caused
+	Status   presence.Status
 }
 
 // Engine is the probe → filter → state machine pipeline. The daemon ticks it
@@ -119,6 +131,7 @@ func (e *Engine) Tick() Snapshot {
 	snap.Ended = e.reg.Prune(r.At, workload.Alive)
 	procs := workload.NewProcs()
 	r.Evidence = e.filter(r.Evidence, procs, &snap.Filtered)
+	baseFiltered := filteredKinds(snap.Filtered)
 
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -145,6 +158,7 @@ func (e *Engine) Tick() Snapshot {
 	e.lastTick = now
 
 	base, _ := e.base.Update(r)
+	snap.Sources = append(snap.Sources, Source{Reading: r, Filtered: baseFiltered, Status: base})
 	best := base
 	lastUsed, ignored := base.LastUsed, base.IgnoredInput
 	var sessions []presence.SessionStatus
@@ -173,8 +187,11 @@ func (e *Engine) Tick() Snapshot {
 			// a software KVM types through a virtual device, which it skips.
 			ar.Input = r.Input
 		}
+		n := len(snap.Filtered)
 		ar.Evidence = e.filter(slices.Clone(ar.Evidence), procs, &snap.Filtered)
 		st, _ := a.m.Update(ar)
+		snap.Sources = append(snap.Sources, Source{Session: id, UserHash: e.hash(a.info.User), Reading: ar,
+			Filtered: filteredKinds(snap.Filtered[n:]), Status: st})
 		sessions = append(sessions, presence.SessionStatus{
 			ID: id, UserHash: e.hash(a.info.User), State: st.State, IdleSeconds: st.IdleSeconds,
 			Locked: st.Locked, Remote: st.Remote, Confidence: st.Confidence, Reasons: st.Reasons,
@@ -206,6 +223,14 @@ func (e *Engine) Tick() Snapshot {
 	e.cur = merged
 	snap.Status = merged
 	return snap
+}
+
+func filteredKinds(f []Filtered) []string {
+	var out []string
+	for _, e := range f {
+		out = append(out, e.Kind)
+	}
+	return out
 }
 
 // filter drops evidence caused by workloads, recording it in out.
