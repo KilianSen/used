@@ -3,6 +3,7 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"github.com/KilianSen/used/internal/learn"
 	"os"
 	"strings"
 	"time"
@@ -188,6 +189,27 @@ func printExplain(ex daemon.Explain) {
 		fmt.Println("\n" + bold("ignored evidence") + dim(" (caused by workloads)"))
 		for _, f := range ex.Filtered {
 			fmt.Printf("  %s ← %s\n", evidenceString(f.Kind, f.PID, f.Detail), f.Tag)
+		}
+	}
+	if l := ex.Learned; l != nil {
+		note := fmt.Sprintf(" (advice only; learned from %.0f breaks", l.Breaks)
+		if !l.Enough {
+			note += ", too few to rely on"
+		}
+		fmt.Println("\n" + bold("learned") + dim(note+")"))
+		if len(l.Guesses) == 0 {
+			fmt.Println(dim("  nobody is on a break"))
+		}
+		for _, g := range l.Guesses {
+			who := "this machine"
+			if g.Session != "" {
+				who = "session " + g.Session
+			}
+			var why []string
+			for _, c := range g.Why {
+				why = append(why, fmt.Sprintf("%s %+.1f", c.Feature, c.Value))
+			}
+			fmt.Printf("  %s: %.0f%% likely back within %s  %s\n", who, 100*g.Back, learn.Horizon, dim(strings.Join(why, ", ")))
 		}
 	}
 	if len(ex.Rules) > 0 {

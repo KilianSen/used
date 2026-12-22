@@ -1,0 +1,263 @@
+package learn
+
+import (
+	"math"
+	"math/rand/v2"
+	"os"
+	"testing"
+	"time"
+
+	"github.com/KilianSen/used/internal/presence"
+	"github.com/KilianSen/used/internal/record"
+	"github.com/KilianSen/used/internal/sense"
+)
+
+const idleAfter = 2 * time.Minute
+
+var monday = time.Date(2026, 1, 5, 0, 0, 0, 0, time.UTC)
+
+// sim writes what the recorder would: a line a minute, and one when input
+// comes back.
+type sim struct {
+	r     *rand.Rand
+	at    time.Time
+	last  time.Time // last input
+	lines []record.Line
+}
+
+func (s *sim) line(state presence.State, ev []sense.Evidence, locked bool, why string) {
+	s.lines = append(s.lines, record.Line{At: s.at, Why: why, State: state, Machine: state, Override: "none",
+		Reading: sense.Reading{At: s.at, Idle: s.at.Sub(s.last), Source: sense.SourceHID, Evidence: ev, Locked: locked, Display: "on"}})
+}
+
+// session: work for a while, then a break; repeated.
+//
+// signal(watching) gives the evidence during a break. While watching, people
+// are still there and come back soon; otherwise they're away for long.
+func simulate(seed uint64, days int, signal func(r *rand.Rand, watching bool) []sense.Evidence) []record.Line {
+	s := &sim{r: rand.New(rand.NewPCG(seed, 7))} //nolint:gosec // a simulation, the same every run
+	s.at = monday.Add(8 * time.Hour)
+	end := monday.AddDate(0, 0, days)
+	for s.at.Before(end) {
+		s.last = s.at
+		s.line(presence.Active, nil, false, record.Input)
+		for range 20 + s.r.IntN(40) { // working: input all the time
+			s.at = s.at.Add(time.Minute)
+			s.last = s.at.Add(-time.Duration(s.r.IntN(20)) * time.Second)
+			s.line(presence.Active, nil, false, record.Minute)
+		}
+		watching := s.r.Float64() < 0.4
+		mean := 45.0
+		if watching {
+			mean = 6
+		}
+		away := time.Duration((1 + s.r.ExpFloat64()*mean) * float64(time.Minute))
+		ev := signal(s.r, watching)
+		locked := !watching && s.r.Float64() < 0.3
+		for b := s.last.Add(time.Minute); b.Before(s.last.Add(away)); b = b.Add(time.Minute) {
+			s.at = b
+			state := presence.Present
+			if s.at.Sub(s.last) > 10*time.Minute && len(ev) == 0 || locked {
+				state = presence.Unused
+			}
+			s.line(state, ev, locked, record.Minute)
+		}
+		s.at = s.last.Add(away)
+		if s.at.Hour() >= 20 { // night
+			next := time.Date(s.at.Year(), s.at.Month(), s.at.Day()+1, 8, 0, 0, 0, time.UTC)
+			s.at = next.Add(time.Duration(s.r.IntN(60)) * time.Minute)
+		}
+	}
+	return s.lines
+}
+
+func audioWhenWatching(r *rand.Rand, watching bool) []sense.Evidence {
+	if watching && r.Float64() < 0.8 || !watching && r.Float64() < 0.1 {
+		return []sense.Evidence{{Kind: sense.KindAudio}}
+	}
+	return nil
+}
+
+func audioAtRandom(r *rand.Rand, _ bool) []sense.Evidence {
+	if r.Float64() < 0.4 {
+		return []sense.Evidence{{Kind: sense.KindAudio}}
+	}
+	return nil
+}
+
+// With a signal that tells who is still there, the model must use it. How
+// much it can gain is limited by how random breaks are: even knowing exactly
+// who is watching (camera here) gains only 12–16% in this simulation, so audio
+// that is right 80% of the time must gain a part of that.
+func TestSignalsHelp(t *testing.T) {
+	knows := func(r *rand.Rand, watching bool) []sense.Evidence {
+		ev := audioWhenWatching(r, watching)
+		if watching {
+			ev = append(ev, sense.Evidence{Kind: sense.KindCamera})
+		}
+		return ev
+	}
+	for seed := range uint64(4) {
+		t.Run("", func(t *testing.T) {
+			t.Parallel()
+			samples := Samples(simulate(seed, 42, audioWhenWatching), time.UTC, idleAfter, Horizon)
+			s := Replay(samples, time.UTC)
+			t.Logf("%d audio: %+v", seed, s)
+			if s.Breaks < 300 || s.Model.Brier >= 0.97*s.IdleOnly.Brier || s.Model.LogLoss >= 0.97*s.IdleOnly.LogLoss {
+				t.Errorf("%d: the signal didn't help: %+v", seed, s)
+			}
+			m := Fit(samples, monday.AddDate(0, 0, 50))
+			if w := m.Weights[index[sense.KindAudio]]; w < 0.5 {
+				t.Errorf("%d: audio weight %.2f", seed, w)
+			}
+			if w := m.Weights[index["locked"]]; w >= 0 {
+				t.Errorf("%d: locked weight %.2f", seed, w)
+			}
+			k := Replay(Samples(simulate(seed, 42, knows), time.UTC, idleAfter, Horizon), time.UTC)
+			t.Logf("%d knows: %+v", seed, k)
+			if k.Model.Brier >= 0.9*k.IdleOnly.Brier || k.Model.Brier >= s.Model.Brier {
+				t.Errorf("%d: knowing who's watching didn't help: %+v", seed, k)
+			}
+		})
+	}
+}
+
+// A signal that means nothing must not make it worse.
+func TestNoiseDoesNoHarm(t *testing.T) {
+	for seed := range uint64(4) {
+		t.Run("", func(t *testing.T) {
+			t.Parallel()
+			s := Replay(Samples(simulate(seed, 42, audioAtRandom), time.UTC, idleAfter, Horizon), time.UTC)
+			t.Logf("%d: %+v", seed, s)
+			if s.Breaks < 300 || s.Model.Brier > 1.03*s.IdleOnly.Brier {
+				t.Errorf("%d: noise made it worse: %+v", seed, s)
+			}
+		})
+	}
+}
+
+// Evidence only ever argues for someone being there.
+func TestEvidenceNeverNegative(t *testing.T) {
+	// Audio while away, silence while watching: the data says audio means
+	// nobody; the model mustn't say so.
+	inverted := func(r *rand.Rand, watching bool) []sense.Evidence { return audioWhenWatching(r, !watching) }
+	m := Fit(Samples(simulate(1, 30, inverted), time.UTC, idleAfter, Horizon), monday.AddDate(0, 0, 40))
+	for j, f := range Features {
+		if positive[j] && m.Weights[j] < 0 {
+			t.Errorf("%s: weight %.3f", f, m.Weights[j])
+		}
+	}
+}
+
+func TestSamples(t *testing.T) {
+	at := monday.Add(9 * time.Hour)
+	var lines []record.Line
+	last := at
+	// add a line a minute from..to (minutes after at), idle since the last input.
+	add := func(from, to int, st presence.State, override string) {
+		for m := from; m <= to; m++ {
+			a := at.Add(time.Duration(m) * time.Minute)
+			if st == presence.Active {
+				last = a
+			}
+			lines = append(lines, record.Line{At: a, State: st, Override: override,
+				Reading: sense.Reading{At: a, Idle: a.Sub(last), Source: sense.SourceHID}})
+		}
+	}
+	add(0, 0, presence.Active, "none")
+	add(1, 1, presence.Active, "none")    // idle 0: working
+	add(2, 6, presence.Present, "none")   // a break; back at 9
+	add(7, 8, presence.Present, "none")   // still the break
+	add(9, 9, presence.Active, "none")    // back
+	add(10, 25, presence.Present, "none") // the next break: nothing until 25
+	add(26, 26, presence.Present, "hold")
+	add(27, 40, presence.Present, "none")
+	add(42, 42, presence.Active, "none") // after a gap in the recording
+
+	got := Samples(lines, time.UTC, idleAfter, Horizon)
+	var first, second []Sample
+	for _, s := range got {
+		if s.At.Before(at.Add(9 * time.Minute)) {
+			first = append(first, s)
+		} else {
+			second = append(second, s)
+		}
+	}
+	// First break: idle ≥ 2 min from minute 3 to 8, all back within 10 min.
+	if len(first) != 6 {
+		t.Fatalf("first break: %d samples: %+v", len(first), first)
+	}
+	for _, s := range first {
+		if !s.Yes || math.Abs(s.W-1.0/6) > 1e-9 || !s.Settled.Equal(at.Add(9*time.Minute)) {
+			t.Errorf("first break: %+v", s)
+		}
+	}
+	// Second break: idle ≥ 2 min from 11. Until 15 the 10 minutes pass
+	// before the hold at 26: no. From 16 to 25 the hold hides the answer, at
+	// 26 it's on. 27 to 29 have their 10 minutes before the gap at 41: no.
+	// The rest don't. One break throughout.
+	if len(second) != 8 {
+		t.Fatalf("second break: %d samples: %+v", len(second), second)
+	}
+	for _, s := range second {
+		if s.Yes || !s.Settled.Equal(s.At.Add(Horizon)) || math.Abs(s.W-1.0/8) > 1e-9 {
+			t.Errorf("second break: %+v", s)
+		}
+	}
+}
+
+// Training sees only what was settled.
+func TestNoPeeking(t *testing.T) {
+	samples := Samples(simulate(2, 30, audioWhenWatching), time.UTC, idleAfter, Horizon)
+	cut := monday.AddDate(0, 0, 15)
+	var known []Sample
+	for _, s := range samples {
+		if !s.Settled.After(cut) {
+			known = append(known, s)
+		}
+	}
+	a, b := Fit(samples, cut), Fit(known, cut)
+	for j := range a.Weights {
+		if a.Weights[j] != b.Weights[j] {
+			t.Fatal("the future changed the model")
+		}
+	}
+}
+
+func TestNothingToLearn(t *testing.T) {
+	if Fit(nil, monday) != nil {
+		t.Error("a model from nothing")
+	}
+	if s := Replay(nil, time.UTC); s.Samples != 0 {
+		t.Errorf("%+v", s)
+	}
+}
+
+// What the recorder writes and reads back is what the model learns from:
+// the same score as from the lines themselves.
+func TestThroughRecorder(t *testing.T) {
+	lines := simulate(5, 30, audioWhenWatching)
+	dir := t.TempDir()
+	rec, err := record.Open(dir, 365*24*time.Hour, func(p string) error { return os.WriteFile(p, nil, 0o600) })
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, l := range lines {
+		if err := rec.Add([]record.Line{l}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec.Close()
+	var back []record.Line
+	if err := record.Read(dir, func(l record.Line) error { back = append(back, l); return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if len(back) != len(lines) {
+		t.Fatalf("wrote %d lines, read %d", len(lines), len(back))
+	}
+	a := Replay(Samples(lines, time.UTC, idleAfter, Horizon), time.UTC)
+	b := Replay(Samples(back, time.UTC, idleAfter, Horizon), time.UTC)
+	if a.Samples == 0 || a != b {
+		t.Errorf("in memory %+v, through the recorder %+v", a, b)
+	}
+}
