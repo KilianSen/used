@@ -683,7 +683,11 @@ Both are for the person at the machine; neither changes what is reported.
   portable menu model plus one backend per OS: NSStatusItem via purego/objc
   (macOS), Shell_NotifyIcon (Windows), StatusNotifierItem + dbusmenu
   (Linux; GNOME needs the AppIndicator extension). Nothing starts it
-  automatically yet (**planned**: `used install --tray`).
+  automatically yet (**planned**: `used install --tray`). `--background`
+  starts a copy without the terminal and returns: the shell gets its prompt
+  back and closing the terminal doesn't end the tray. A copy that fails
+  within 2 s is reported there; one that keeps waiting for a tray host (up
+  to a minute, for a start at login) is not.
 
 ### 6.6 Local API and access control
 

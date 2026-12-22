@@ -113,7 +113,7 @@ go build -o used ./cmd/used && ./used install
 ./used history --since 2h --exit-code   # anyone here? 0 no, 3 yes, 4 unknown
 ./used exec --tag job-7 -- ./render.sh
 ./used hold --for 2h     # I'm here, don't schedule
-./used tray              # menu-bar / tray icon with hold and release
+./used tray              # menu-bar / tray icon with hold and release (--background: detached)
 ```
 
 Config: `used config` prints the paths and the effective config. The
