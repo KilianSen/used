@@ -114,6 +114,11 @@ func RecordDir(system bool) (string, error) {
 	if system {
 		return filepath.Join(config.SystemDir(), "record"), nil
 	}
+	// On Windows the local app data: the config dir roams, and weeks of
+	// recordings have no business on a profile server.
+	if dir := os.Getenv("LOCALAPPDATA"); runtime.GOOS == "windows" && dir != "" {
+		return filepath.Join(dir, "used", "record"), nil
+	}
 	dir, err := os.UserConfigDir()
 	if err != nil {
 		return "", err
@@ -122,7 +127,7 @@ func RecordDir(system bool) (string, error) {
 }
 
 // openRecorder starts recording if the config asks for it.
-func openRecorder(cfg config.Config) (*record.Recorder, error) {
+func openRecorder(cfg config.Config, log *slog.Logger) (*record.Recorder, error) {
 	if !cfg.Record.Enabled {
 		return nil, nil
 	}
@@ -134,7 +139,7 @@ func openRecorder(cfg config.Config) (*record.Recorder, error) {
 	if cfg.System {
 		create = func(p string) error { return sysdir.WritePrivate(p, nil) }
 	}
-	return record.Open(dir, cfg.Record.Keep, create)
+	return record.Open(dir, cfg.Record.Keep, create, func(err error) { log.Warn("recording", "err", err) })
 }
 
 // recordTick writes what the sources saw, if recording.
@@ -149,7 +154,7 @@ func (d *Daemon) recordTick(snap Snapshot) {
 			Override: snap.Status.Override.Mode, Workloads: len(d.reg.Leases()), Filtered: s.Filtered, Reading: s.Reading})
 	}
 	if err := d.rec.Add(lines); err != nil {
-		d.log.Warn("recording failed; trying again", "err", err)
+		d.log.Warn("recording", "err", err)
 	}
 }
 
@@ -164,8 +169,9 @@ func (d *Daemon) trainLoop(ctx context.Context) {
 		var lines []record.Line
 		err := record.Read(dir, func(l record.Line) error { lines = append(lines, l); return nil })
 		if err != nil {
-			d.log.Warn("can't read the recordings to learn from", "err", err)
-		} else {
+			d.log.Warn("some recordings can't be read; learning from the rest", "err", err)
+		}
+		if len(lines) > 0 {
 			now := time.Now()
 			m := learn.Fit(learn.Samples(lines, time.Local, d.cfg.Presence.IdleAfter, learn.Horizon), now)
 			d.learnMu.Lock()
@@ -320,7 +326,7 @@ func (d *Daemon) Run(ctx context.Context) error {
 			return fmt.Errorf("api token: %w", err)
 		}
 	}
-	if rec, err := openRecorder(d.cfg); err != nil {
+	if rec, err := openRecorder(d.cfg, d.log); err != nil {
 		d.log.Warn("not recording", "err", err)
 	} else if rec != nil {
 		d.rec = rec

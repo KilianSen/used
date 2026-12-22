@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"time"
 
 	"github.com/KilianSen/used/internal/config"
@@ -42,8 +43,10 @@ func cmdLearn(cfg config.Config, args []string) error {
 		return fmt.Errorf("no recordings in %s: set [record] enabled = true and restart the daemon", *dir)
 	case errors.Is(err, fs.ErrPermission):
 		return fmt.Errorf("the recordings are readable by admins only: use sudo or an elevated terminal (%w)", err)
-	case err != nil:
+	case err != nil && len(lines) == 0:
 		return err
+	case err != nil:
+		fmt.Fprintln(os.Stderr, "skipped:", err)
 	}
 	samples := learn.Samples(lines, time.Local, cfg.Presence.IdleAfter, learn.Horizon)
 	score := learn.Replay(samples, time.Local)

@@ -238,11 +238,14 @@ func TestNothingToLearn(t *testing.T) {
 func TestThroughRecorder(t *testing.T) {
 	lines := simulate(5, 30, audioWhenWatching)
 	dir := t.TempDir()
-	rec, err := record.Open(dir, 365*24*time.Hour, func(p string) error { return os.WriteFile(p, nil, 0o600) })
+	rec, err := record.Open(dir, 365*24*time.Hour, func(p string) error { return os.WriteFile(p, nil, 0o600) }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, l := range lines {
+	for i, l := range lines {
+		if i%100 == 0 {
+			rec.Sync() // far faster than a tick
+		}
 		if err := rec.Add([]record.Line{l}); err != nil {
 			t.Fatal(err)
 		}
@@ -259,5 +262,20 @@ func TestThroughRecorder(t *testing.T) {
 	b := Replay(Samples(back, time.UTC, idleAfter, Horizon), time.UTC)
 	if a.Samples == 0 || a != b {
 		t.Errorf("in memory %+v, through the recorder %+v", a, b)
+	}
+}
+
+// Training before a break is over sees only how far it had got.
+func TestNoPeekingIntoBreaks(t *testing.T) {
+	at := time.Date(2026, 3, 2, 10, 0, 0, 0, time.UTC)
+	var ss []Sample
+	for i := range 6 {
+		ss = append(ss, Sample{At: at.Add(time.Duration(i) * time.Minute), Settled: at.Add(time.Duration(i+10) * time.Minute), W: 1.0 / 6, Break: 7})
+	}
+	w := seen(ss, at.Add(12*time.Minute)) // three settled
+	for i, want := range []float64{1.0 / 3, 1.0 / 3, 1.0 / 3, 0, 0, 0} {
+		if math.Abs(w[i]-want) > 1e-9 {
+			t.Fatalf("weights %v", w)
+		}
 	}
 }

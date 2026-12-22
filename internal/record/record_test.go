@@ -1,6 +1,8 @@
 package record
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -32,7 +34,7 @@ func readAll(t *testing.T, dir string) []Line {
 
 func TestWhatIsWritten(t *testing.T) {
 	dir := t.TempDir()
-	r, err := Open(dir, 30*24*time.Hour, create)
+	r, err := Open(dir, 30*24*time.Hour, create, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -88,7 +90,7 @@ func TestKeep(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	r, err := Open(dir, 30*24*time.Hour, create)
+	r, err := Open(dir, 30*24*time.Hour, create, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -110,7 +112,7 @@ func TestKeep(t *testing.T) {
 // A clock set back keeps writing to the day it's at.
 func TestClockBack(t *testing.T) {
 	dir := t.TempDir()
-	r, _ := Open(dir, 30*24*time.Hour, create)
+	r, _ := Open(dir, 30*24*time.Hour, create, nil)
 	_ = r.Add([]Line{line(start.Add(5*time.Minute), 0, presence.Active)})
 	_ = r.Add([]Line{line(start, time.Second, presence.Unused)})
 	r.Close()
@@ -127,7 +129,7 @@ func TestPrivate(t *testing.T) {
 		t.Skip("modes don't apply")
 	}
 	dir := filepath.Join(t.TempDir(), "record")
-	r, err := Open(dir, 24*time.Hour, create)
+	r, err := Open(dir, 24*time.Hour, create, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +149,7 @@ func TestPrivate(t *testing.T) {
 // Times worked out anew on each reading jitter by milliseconds: no change.
 func TestJitterIsNoChange(t *testing.T) {
 	dir := t.TempDir()
-	r, _ := Open(dir, 24*time.Hour, create)
+	r, _ := Open(dir, 24*time.Hour, create, nil)
 	shell := start.Add(-time.Hour)
 	for s := range 30 {
 		l := line(start.Add(time.Duration(s)*time.Second), time.Hour, presence.Unused)
@@ -163,4 +165,124 @@ func TestJitterIsNoChange(t *testing.T) {
 	if got := readAll(t, dir); len(got) != 2 || got[1].Why != Change {
 		t.Errorf("got %d lines: %+v", len(got), got)
 	}
+}
+
+func names(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, _ := os.ReadDir(dir)
+	var out []string
+	for _, e := range entries {
+		out = append(out, e.Name())
+	}
+	return out
+}
+
+// An old file that can't be tidied up is reported; recording goes on.
+func TestTidyFailureKeepsRecording(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "2026-02-25.jsonl"), 0o700); err != nil { // can't be read as a file
+		t.Fatal(err)
+	}
+	var warned []error
+	r, _ := Open(dir, 30*24*time.Hour, create, func(err error) { warned = append(warned, err) })
+	for s := range 3 {
+		_ = r.Add([]Line{line(start.Add(time.Duration(s)*time.Minute), 0, presence.Active)})
+	}
+	r.Close()
+	var got []Line
+	err := Read(dir, func(l Line) error { got = append(got, l); return nil })
+	if len(got) != 3 || err == nil {
+		t.Errorf("got %d lines and %v, want 3 and the directory reported", len(got), err)
+	}
+	if len(warned) == 0 {
+		t.Error("the failure wasn't reported")
+	}
+}
+
+// Compressed, but the original couldn't be deleted: no line twice.
+func TestCompressedBefore(t *testing.T) {
+	dir := t.TempDir()
+	r, _ := Open(dir, 30*24*time.Hour, create, nil)
+	_ = r.Add([]Line{line(start, 0, presence.Active)})
+	_ = r.Add([]Line{line(start.Add(5*time.Minute), 0, presence.Active)}) // the next day: compresses the first
+	r.Close()
+	gz := filepath.Join(dir, "2026-03-01.jsonl.gz")
+	b, err := readFile(gz)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "2026-03-01.jsonl"), b, 0o600); err != nil { // as if the delete had failed
+		t.Fatal(err)
+	}
+	r, _ = Open(dir, 30*24*time.Hour, create, nil)
+	_ = r.Add([]Line{line(start.Add(10*time.Minute), 0, presence.Active)})
+	r.Close()
+	if got := readAll(t, dir); len(got) != 3 {
+		t.Errorf("got %d lines, want 3", len(got))
+	}
+	if n := names(t, dir); len(n) != 2 {
+		t.Errorf("files %v", n)
+	}
+}
+
+// A clock that jumps years ahead deletes nothing.
+func TestClockJumpsAhead(t *testing.T) {
+	dir := t.TempDir()
+	r, _ := Open(dir, 30*24*time.Hour, create, nil)
+	_ = r.Add([]Line{line(start, 0, presence.Active)})
+	_ = r.Add([]Line{line(start.AddDate(5, 0, 0), 0, presence.Active)})
+	_ = r.Add([]Line{line(start.Add(time.Hour), 0, presence.Active)}) // put right: back to the right day
+	r.Close()
+	if got := readAll(t, dir); len(got) != 3 {
+		t.Errorf("got %d lines, want 3: %v", len(got), names(t, dir))
+	}
+	if _, err := os.Stat(filepath.Join(dir, "2026-03-02.jsonl")); err != nil {
+		t.Error("didn't go back to the right day:", err)
+	}
+}
+
+// Damaged files and lines are skipped; the rest is read.
+func TestDamaged(t *testing.T) {
+	dir := t.TempDir()
+	r, _ := Open(dir, 30*24*time.Hour, create, nil)
+	_ = r.Add([]Line{line(start.Add(5*time.Minute), 0, presence.Active)})
+	r.Close()
+	if err := os.WriteFile(filepath.Join(dir, "2026-02-27.jsonl.gz"), []byte("not gzip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	long := append(bytes.Repeat([]byte("x"), maxLine+10), '\n')
+	ok, _ := json.Marshal(line(start, 0, presence.Active))
+	if err := os.WriteFile(filepath.Join(dir, "2026-02-28.jsonl"), append(long, append(ok, '\n')...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var got []Line
+	err := Read(dir, func(l Line) error { got = append(got, l); return nil })
+	if len(got) != 2 || err == nil {
+		t.Errorf("got %d lines and %v, want 2 and an error", len(got), err)
+	}
+}
+
+// A stuck disk doesn't hold up Add; what didn't fit is reported.
+func TestStuckDisk(t *testing.T) {
+	stuck := make(chan struct{})
+	slow := func(p string) error { <-stuck; return create(p) }
+	r, _ := Open(t.TempDir(), 30*24*time.Hour, slow, nil)
+	deadline := time.Now().Add(5 * time.Second)
+	for s := range queued + 10 {
+		l := line(start.Add(time.Duration(s)*time.Minute), 0, presence.Active)
+		_ = r.Add([]Line{l})
+		if time.Now().After(deadline) {
+			t.Fatal("Add waited for the disk")
+		}
+	}
+	close(stuck)
+	reported := false
+	for s := 0; s < 500 && !reported; s++ { // until the writer has caught up
+		reported = r.Add([]Line{line(start.Add(time.Duration(1000+s)*time.Minute), 0, presence.Active)}) != nil
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !reported {
+		t.Error("dropped lines weren't reported")
+	}
+	r.Close()
 }

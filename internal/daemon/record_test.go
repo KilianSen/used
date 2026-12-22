@@ -18,7 +18,7 @@ func TestRecordTick(t *testing.T) {
 	e, now := newTestEngine(t)
 	d.engine, d.reg = e, e.reg
 	dir := t.TempDir()
-	rec, err := record.Open(dir, 24*time.Hour, func(p string) error { return os.WriteFile(p, nil, 0o600) })
+	rec, err := record.Open(dir, 24*time.Hour, func(p string) error { return os.WriteFile(p, nil, 0o600) }, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -186,8 +186,8 @@ func (c Config) validate() error {
 			return fmt.Errorf("restore.allow: want shutdown or sleep, got %q", a)
 		}
 	}
-	if c.Record.Keep < 24*time.Hour {
-		return errors.New("record.keep must be at least 24h")
+	if c.Record.Keep < 24*time.Hour || c.Record.Keep > 90*24*time.Hour {
+		return errors.New("record.keep must be between 24h and 90 days (2160h)")
 	}
 	for _, a := range c.API.Listen {
 		if _, port, err := net.SplitHostPort(a); err != nil || port == "" {

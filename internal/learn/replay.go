@@ -69,11 +69,9 @@ func Replay(samples []Sample, loc *time.Location) Score {
 
 func average(samples []Sample, now time.Time) float64 {
 	yes, n := 1.0, 2.0
-	for _, s := range samples {
-		if !s.Settled.After(now) {
-			yes += s.W * truth(s.Yes)
-			n += s.W
-		}
+	for i, w := range seen(samples, now) {
+		yes += w * truth(samples[i].Yes)
+		n += w
 	}
 	return yes / n
 }

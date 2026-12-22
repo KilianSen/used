@@ -63,6 +63,26 @@ type Sample struct {
 	Yes     bool      // input came back within the horizon
 	Settled time.Time // when that was known
 	W       float64   // 1 / the number of samples of its break: each break counts once
+	Break   int       // which break it belongs to
+}
+
+// seen weighs the samples settled by now so that each break counts once,
+// by its samples settled by then: those after would tell how long it went
+// on. 0 for the rest.
+func seen(samples []Sample, now time.Time) []float64 {
+	n := map[int]int{}
+	for _, s := range samples {
+		if !s.Settled.After(now) {
+			n[s.Break]++
+		}
+	}
+	w := make([]float64, len(samples))
+	for i, s := range samples {
+		if !s.Settled.After(now) {
+			w[i] = 1 / float64(n[s.Break])
+		}
+	}
+	return w
 }
 
 // X turns a recorded line into features. Times of day are those of loc.
@@ -110,8 +130,9 @@ func Samples(lines []record.Line, loc *time.Location, idleAfter, horizon time.Du
 		bySession[l.Session] = append(bySession[l.Session], l)
 	}
 	var out []Sample
+	breaks := 0
 	for _, s := range order {
-		out = append(out, sessionSamples(bySession[s], loc, idleAfter, horizon)...)
+		out = append(out, sessionSamples(bySession[s], loc, idleAfter, horizon, &breaks)...)
 	}
 	slices.SortStableFunc(out, func(a, b Sample) int { return a.At.Compare(b.At) })
 	return out
@@ -124,12 +145,16 @@ func back(l record.Line, since time.Time) bool {
 	return l.State == presence.Active && lastInput(l).Sub(since) > time.Second
 }
 
-func sessionSamples(ls []record.Line, loc *time.Location, idleAfter, horizon time.Duration) []Sample {
+func sessionSamples(ls []record.Line, loc *time.Location, idleAfter, horizon time.Duration, breaks *int) []Sample {
 	var out []Sample
 	var brk []int // indices in out of the current break's samples
 	endBreak := func() {
 		for _, i := range brk {
 			out[i].W = 1 / float64(len(brk))
+			out[i].Break = *breaks
+		}
+		if len(brk) > 0 {
+			*breaks++
 		}
 		brk = nil
 	}
@@ -192,11 +217,12 @@ func Fit(samples []Sample, now time.Time, features ...string) *Model {
 	var ws []float64
 	var ys []float64
 	total := 0.0
-	for _, s := range samples {
+	weights := seen(samples, now)
+	for i, s := range samples {
 		if s.Settled.After(now) {
 			continue
 		}
-		w := s.W * math.Exp2(-float64(max(now.Sub(s.At), 0))/float64(halfLife))
+		w := weights[i] * math.Exp2(-float64(max(now.Sub(s.At), 0))/float64(halfLife))
 		xs, ws = append(xs, s.X), append(ws, w)
 		ys = append(ys, truth(s.Yes))
 		total += w

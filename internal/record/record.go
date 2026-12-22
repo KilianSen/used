@@ -10,7 +10,6 @@
 package record
 
 import (
-	"bufio"
 	"bytes"
 	"compress/gzip"
 	"encoding/json"
@@ -65,29 +64,60 @@ const (
 // watched: a minute, and some slack for a slow tick.
 const MaxGap = every + 30*time.Second
 
-// Recorder writes lines. It isn't safe for concurrent use.
+// Recorder writes lines. Add isn't safe for concurrent use; the writing
+// itself happens on a goroutine of its own, so a slow or stuck disk never
+// holds up the caller.
 type Recorder struct {
-	dir     string
-	keep    time.Duration
-	create  func(path string) error // makes an empty file with the right permissions
-	f       *os.File
-	day     string
+	dir    string
+	keep   time.Duration
+	create func(path string) error // makes an empty file with the right permissions
+	warn   func(error)
+
+	// Used by Add only.
 	last    map[string]Line // by session: the last line written
 	prev    map[string]Line // by session: the last line seen
+	dropped int             // lines the writer had no room for, since the last report
+
+	queue chan job
+	done  chan struct{}
+
+	// Used by the writer only.
+	f       *os.File
+	day     string
 	failing bool
 }
 
+const (
+	// queued: batches waiting for the disk. A tick makes at most one, so
+	// this is a few minutes of a stuck disk; after that lines are dropped.
+	queued = 256
+	// backwards: a clock set back by more than this starts writing to the
+	// earlier day again; less (a correction around midnight) doesn't.
+	backwards = time.Hour
+	// closeWait: how long Close waits for the disk.
+	closeWait = 5 * time.Second
+)
+
 // Open starts recording into dir. create makes an empty file only its owner
-// (admins, or the user) can read.
-func Open(dir string, keep time.Duration, create func(path string) error) (*Recorder, error) {
+// (admins, or the user) can read. warn hears what goes wrong while writing,
+// once each time it starts going wrong; nil ignores it.
+func Open(dir string, keep time.Duration, create func(path string) error, warn func(error)) (*Recorder, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
-	return &Recorder{dir: dir, keep: keep, create: create, last: map[string]Line{}, prev: map[string]Line{}}, nil
+	if warn == nil {
+		warn = func(error) {}
+	}
+	r := &Recorder{dir: dir, keep: keep, create: create, warn: warn, last: map[string]Line{}, prev: map[string]Line{},
+		queue: make(chan job, queued), done: make(chan struct{})}
+	go r.writer()
+	return r, nil
 }
 
 // Add records the sources of one tick, as far as they're worth a line. A
 // source that isn't in a tick is no longer watched; its next line is First.
+// It never waits for the disk: an error means lines were dropped because the
+// writer is behind.
 func (r *Recorder) Add(lines []Line) error {
 	seen := map[string]bool{}
 	var out []Line
@@ -121,14 +151,58 @@ func (r *Recorder) Add(lines []Line) error {
 	if len(out) == 0 {
 		return nil
 	}
-	return r.write(out)
+	select {
+	case r.queue <- job{lines: out}:
+		if r.dropped > 0 {
+			n := r.dropped
+			r.dropped = 0
+			return fmt.Errorf("recording: the disk was too slow, %d lines were dropped", n)
+		}
+	default:
+		r.dropped += len(out)
+	}
+	return nil
+}
+
+func (r *Recorder) writer() {
+	defer close(r.done)
+	for j := range r.queue {
+		if j.synced != nil {
+			close(j.synced)
+			continue
+		}
+		r.report(r.write(j.lines))
+	}
+	if r.f != nil {
+		r.report(r.f.Close())
+		r.f = nil
+	}
+}
+
+// report passes on the first error of a run of them: they'd fill the log.
+func (r *Recorder) report(err error) {
+	if err == nil {
+		r.failing = false
+		return
+	}
+	if !r.failing {
+		r.warn(err)
+	}
+	r.failing = true
 }
 
 func (r *Recorder) write(lines []Line) error {
-	day := lines[0].At.UTC().Format(time.DateOnly)
-	if r.f == nil || day > r.day { // never back to an earlier day: the clock was set back
-		if err := r.rotate(day, lines[0].At); err != nil {
-			return r.fail(err)
+	at := lines[0].At.UTC()
+	day := at.Format(time.DateOnly)
+	switch {
+	case r.f == nil, day > r.day:
+		if err := r.rotate(day, at); err != nil {
+			return err
+		}
+	case day < r.day && at.Before(dayStart(r.day).Add(-backwards)):
+		// Set back for good, not a correction around midnight.
+		if err := r.rotate(day, at); err != nil {
+			return err
 		}
 	}
 	var buf bytes.Buffer
@@ -140,26 +214,21 @@ func (r *Recorder) write(lines []Line) error {
 		buf.Write(append(b, '\n'))
 	}
 	if _, err := r.f.Write(buf.Bytes()); err != nil {
-		return r.fail(err)
+		r.f.Close()
+		r.f = nil // the next batch opens it afresh
+		return err
 	}
-	r.failing = false
 	return nil
 }
 
-// fail closes the file so that the next write starts afresh. It returns
-// the error the first time only: it would otherwise fill the log.
-func (r *Recorder) fail(err error) error {
-	if r.f != nil {
-		r.f.Close()
-		r.f = nil
-	}
-	if r.failing {
-		return nil
-	}
-	r.failing = true
-	return err
+func dayStart(day string) time.Time {
+	t, _ := time.Parse(time.DateOnly, day)
+	return t
 }
 
+// rotate opens the file of day. Tidying up comes after and can't stop the
+// recording: an old file that can't be compressed or deleted is reported
+// and tried again at the next rotation.
 func (r *Recorder) rotate(day string, now time.Time) error {
 	if r.f != nil {
 		r.f.Close()
@@ -176,16 +245,30 @@ func (r *Recorder) rotate(day string, now time.Time) error {
 		return err
 	}
 	r.f, r.day = f, day
-	return r.tidy(day, now) // once a day, and at start
+	if err := r.tidy(day, now); err != nil {
+		r.warn(fmt.Errorf("recording: tidying up old files: %w", err))
+	}
+	return nil
 }
 
-// tidy compresses past days and deletes those older than keep.
+// tidy compresses past days and deletes those older than keep. Older than
+// keep counts from the newest recording, too, if that's earlier: a clock
+// that jumps years ahead must not delete them all.
 func (r *Recorder) tidy(today string, now time.Time) error {
 	entries, err := os.ReadDir(r.dir)
 	if err != nil {
 		return err
 	}
+	newest := ""
+	for _, e := range entries {
+		if day, _, ok := dayOf(e.Name()); ok && day != today && day > newest {
+			newest = day
+		}
+	}
 	oldest := now.Add(-r.keep).UTC().Format(time.DateOnly)
+	if newest != "" {
+		oldest = min(oldest, dayStart(newest).Add(-r.keep).Format(time.DateOnly))
+	}
 	var errs []error
 	for _, e := range entries {
 		day, ext, ok := dayOf(e.Name())
@@ -208,12 +291,16 @@ func (r *Recorder) compress(path string) error {
 	}
 	gz := path + ".gz"
 	if _, err := os.Stat(gz); err == nil {
-		// Both exist (stopped while compressing): keep both lines, in order.
 		old, err := readFile(gz)
 		if err != nil {
 			return err
 		}
-		b = append(old, b...)
+		if bytes.HasSuffix(old, b) {
+			// Compressed before, but the original couldn't be deleted
+			// (open elsewhere, on Windows): it's all in there.
+			return os.Remove(path)
+		}
+		b = append(old, b...) // written to again after compressing: keep both, in order
 	}
 	var buf bytes.Buffer
 	w := gzip.NewWriter(&buf)
@@ -245,14 +332,30 @@ func (r *Recorder) compress(path string) error {
 	return os.Remove(path)
 }
 
-// Close ends the current file.
+// job is lines to write, or a request to say when all before it are.
+type job struct {
+	lines  []Line
+	synced chan struct{}
+}
+
+// Sync waits until everything added so far is written: for those who add
+// faster than once a second.
+func (r *Recorder) Sync() {
+	ch := make(chan struct{})
+	r.queue <- job{synced: ch}
+	<-ch
+}
+
+// Close writes what is queued and ends the file. It waits for the disk up to
+// closeWait; a stuck one keeps the rest. Add must not be called after.
 func (r *Recorder) Close() error {
-	if r.f == nil {
+	close(r.queue)
+	select {
+	case <-r.done:
 		return nil
+	case <-time.After(closeWait):
+		return errors.New("recording: the disk didn't finish in time")
 	}
-	err := r.f.Close()
-	r.f = nil
-	return err
 }
 
 // dayOf parses YYYY-MM-DD.jsonl or YYYY-MM-DD.jsonl.gz.
@@ -304,8 +407,9 @@ func sameTime(a, b *time.Time) bool {
 	return a == nil && b == nil || a != nil && b != nil && a.Sub(*b).Abs() < time.Second
 }
 
-// Read calls fn for every line in dir, oldest file first. A damaged line is
-// skipped; a damaged file ends the reading with an error.
+// Read calls fn for every line in dir, oldest file first. Damaged lines and
+// files are skipped: the error, if any, lists the files, after all the rest
+// was read. An error from fn ends the reading.
 func Read(dir string, fn func(Line) error) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -322,28 +426,49 @@ func Read(dir string, fn func(Line) error) error {
 		days = append(days, d)
 	}
 	sort.Strings(days)
+	var damaged []error
 	for _, d := range days {
 		names := byDay[d]
 		sort.Sort(sort.Reverse(sort.StringSlice(names))) // .jsonl.gz before .jsonl
 		for _, n := range names {
 			b, err := readFile(filepath.Join(dir, n))
 			if err != nil {
-				return fmt.Errorf("%s: %w", n, err)
+				damaged = append(damaged, fmt.Errorf("%s: %w", n, err))
+				continue
 			}
-			sc := bufio.NewScanner(bytes.NewReader(b))
-			sc.Buffer(make([]byte, 0, 64<<10), 1<<20)
-			for sc.Scan() {
-				var l Line
-				if json.Unmarshal(sc.Bytes(), &l) != nil {
-					continue
-				}
-				if err := fn(l); err != nil {
-					return err
-				}
+			bad, err := eachLine(b, fn)
+			if err != nil {
+				return err
+			}
+			if bad > 0 {
+				damaged = append(damaged, fmt.Errorf("%s: %d damaged lines skipped", n, bad))
 			}
 		}
 	}
-	return nil
+	return errors.Join(damaged...)
+}
+
+// maxLine: a longer line is damage, not a recording.
+const maxLine = 1 << 20
+
+// eachLine calls fn for each line of b that parses; bad counts the rest.
+func eachLine(b []byte, fn func(Line) error) (bad int, err error) {
+	for len(b) > 0 {
+		var raw []byte
+		raw, b, _ = bytes.Cut(b, []byte{'\n'})
+		if len(bytes.TrimSpace(raw)) == 0 {
+			continue
+		}
+		var l Line
+		if len(raw) > maxLine || json.Unmarshal(raw, &l) != nil {
+			bad++
+			continue
+		}
+		if err := fn(l); err != nil {
+			return bad, err
+		}
+	}
+	return bad, nil
 }
 
 func readFile(path string) ([]byte, error) {

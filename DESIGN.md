@@ -928,10 +928,18 @@ evidence kinds and fixed details) and what the state machine made of it, the
 machine's state, the override and the number of workloads. No process IDs,
 app names or anything typed; assertion text only with `report.app_names`.
 One file per day (UTC) in `record/` under the system dir, or the user's
-config dir: `YYYY-MM-DD.jsonl`, compressed to `.jsonl.gz` when the day is
-over, deleted after `record.keep` (30 days). Readable by admins only (the
-user only, for a per-user daemon). About 1 MB a day per source before
-compression.
+config dir (the local app data on Windows, which doesn't roam):
+`YYYY-MM-DD.jsonl`, compressed to `.jsonl.gz` when the day is over, deleted
+after `record.keep` (30 days, at most 90), counted from the newest recording
+if that is older (a clock jumping ahead deletes nothing). Readable by admins
+only (the user only, for a per-user daemon). About 1 MB a day per source
+before compression.
+
+Writing happens on a goroutine of its own: a slow or stuck disk never holds
+up the tick. When it falls more than a few minutes behind, lines are dropped
+and that is logged. A file that can't be compressed or deleted is logged and
+tried again the next day; recording goes on. Damaged files and lines are
+skipped when reading, and named.
 
 **Learned model** (`internal/learn`), in shadow: it advises and changes
 nothing. A logistic regression that estimates, for a source on a break (idle
@@ -1043,11 +1051,11 @@ events  = []                           # empty = all that have a message
 
 [record]
 enabled = false                        # detailed recording and the learned model (§6.10)
-keep    = "720h"                       # days older than this are deleted; at least 24h
+keep    = "720h"                       # days older than this are deleted; 24h to 2160h
 ```
 
 Checks: `0 < idle_after <= unused_after <= present_max`, `heartbeat >= 1s`,
-`logon_is_input` one of the three values, `record.keep >= 24h`. Unknown keys are rejected so typos
+`logon_is_input` one of the three values, `record.keep` between 24h and 90 days. Unknown keys are rejected so typos
 don't silently fall back to defaults. `used config` prints the config that
 runs: with a system install the system config (or, for users who can't
 read it, that it's admin-only) and the socket and token paths; otherwise the
