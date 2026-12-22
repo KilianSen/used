@@ -142,5 +142,10 @@ Desktop notifications (workload started here, welcome back, holds) are
 `[notify] enabled = true`. With the system service they appear in every
 session through its agent.
 
+To try new ways of telling whether someone is there, `[record] enabled =
+true` keeps a detailed, admin-only recording (30 days). A small model learns
+from it which signals mean someone is still there; it only advises (`used
+explain`), and `used learn eval` shows whether it would have guessed better.
+
 See [DESIGN.md](DESIGN.md) for the model, architecture, payload, API,
 config reference and what is not built yet.

@@ -15,6 +15,8 @@ type Explain struct {
 	Leases []workload.Lease `json:"leases"`
 	Rules  []workload.Rule  `json:"rules"`
 	Config any              `json:"config"`
+	// Learned: the shadow model's estimates, with [record] on. Advice only.
+	Learned *Learned `json:"learned,omitempty"`
 }
 
 // LeaseRequest registers a workload. PID 0 means "the caller": the daemon
@@ -44,7 +46,8 @@ func (d *Daemon) routes() http.Handler {
 		d.mu.RLock()
 		snap := d.last
 		d.mu.RUnlock()
-		reply(w, http.StatusOK, Explain{Snapshot: snap, Leases: d.reg.Leases(), Rules: d.cfg.Ignore, Config: d.cfg.Presence})
+		reply(w, http.StatusOK, Explain{Snapshot: snap, Leases: d.reg.Leases(), Rules: d.cfg.Ignore, Config: d.cfg.Presence,
+			Learned: d.learnedNow(snap)})
 	})
 	mux.HandleFunc("GET /v1/events", d.stream)
 	mux.HandleFunc("POST /v1/agent", d.agentStream)

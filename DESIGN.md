@@ -784,6 +784,7 @@ used exec --tag T [--ttl D] [--meta k=v] [--strict] -- cmd
 used restore --at T [--grace D] [--reason R] [--dry-run]
                                      back to the state at T if nobody used it since (§6.9)
 used restore status | cancel
+used learn eval [--dir D] [--json]   would the recorded signals have guessed breaks better? (§6.10)
 used token create NAME --scope S,… | list | revoke NAME
                                      API tokens for TCP (admin)
 used hold [--for D]                  force `present`
@@ -917,6 +918,64 @@ Limits:
 - Wayland desktops that never set logind's idle hint (often KDE, Sway) read
   as active whenever they're unlocked, so restore is refused there.
 
+### 6.10 Recording and the learned model
+
+For trying new ways of telling whether someone is there against what really
+happened. Off unless `[record] enabled = true`.
+
+**Recording** (`internal/record`). For each source (the daemon's own probe,
+each agent's session) a line once a minute, whenever something other than
+time changes (state, reasons, lock, display, lid, remote, evidence kinds,
+workloads, SSH times to the second, …), and when input comes back after at
+least 30 s without any. A line holds the reading (idle time, input counts,
+evidence kinds and fixed details) and what the state machine made of it, the
+machine's state, the override and the number of workloads. No process IDs,
+app names or anything typed; assertion text only with `report.app_names`.
+One file per day (UTC) in `record/` under the system dir, or the user's
+config dir (the local app data on Windows, which doesn't roam):
+`YYYY-MM-DD.jsonl`, compressed to `.jsonl.gz` when the day is over, deleted
+after `record.keep` (30 days, at most 90), counted from the newest recording
+if that is older (a clock jumping ahead deletes nothing). Readable by admins
+only (the user only, for a per-user daemon). About 1 MB a day per source
+before compression.
+
+Writing happens on a goroutine of its own: a slow or stuck disk never holds
+up the tick. When it falls more than a few minutes behind, lines are dropped
+and that is logged. A file that can't be compressed or deleted is logged and
+tried again the next day; recording goes on. Damaged files and lines are
+skipped when reading, and named.
+
+**Learned model** (`internal/learn`), in shadow: it advises and changes
+nothing. A logistic regression that estimates, for a source on a break (idle
+at least `idle_after`, not active), how likely real input comes back within
+10 minutes. Features: how long the break has lasted (log minutes), time of
+day, weekend, each evidence kind, locked, remote, display off, lid closed,
+nobody logged in, SSH typing in the last 10 minutes, and audio with the
+display off.
+
+- Labels come only from what happened: input that presence counted
+  (state `active`) after the moment. Moments without an answer are left out:
+  a gap in the recording (lines more than 90 s apart), a hold or release, or
+  the recording ending.
+- Each break counts once, however many minutes it has; data 21 days old
+  counts half. L2 penalty of about two breaks per weight, on standardised
+  features; fitted by Newton's method.
+- Evidence weights can't go below 0: a signal can only argue for someone
+  being there, as in §2.2.
+- The daemon trains at start and daily. `used explain` shows the estimate
+  per source on a break, with the features that moved it most.
+- `used learn eval` replays the recordings: each day's moments are guessed by
+  models trained on what was settled when the day began, and compared with
+  a model that knows only how long the break has lasted, and with the past
+  average (Brier score and log loss, each break counting once). Scoring
+  starts at 30 breaks.
+
+On simulated breaks where audio is right 80% of the time about who is still
+watching, the signals cut the error by 5–9%; a model told exactly who is
+watching gets 12–16%, which is what the randomness of breaks leaves. Audio
+at random makes no difference. Real recordings decide whether this ever does
+more than advise.
+
 ---
 
 ## 7. Configuration
@@ -993,10 +1052,14 @@ homeassistant = false                  # MQTT discovery
 [notify]
 enabled = false                        # desktop notifications (§6.5)
 events  = []                           # empty = all that have a message
+
+[record]
+enabled = false                        # detailed recording and the learned model (§6.10)
+keep    = "720h"                       # days older than this are deleted; 24h to 2160h
 ```
 
 Checks: `0 < idle_after <= unused_after <= present_max`, `heartbeat >= 1s`,
-`logon_is_input` one of the three values. Unknown keys are rejected so typos
+`logon_is_input` one of the three values, `record.keep` between 24h and 90 days. Unknown keys are rejected so typos
 don't silently fall back to defaults. `used config` prints the config that
 runs: with a system install the system config (or, for users who can't
 read it, that it's admin-only) and the socket and token paths; otherwise the
@@ -1010,6 +1073,9 @@ user config.
   clipboard. Only timestamps, states, PIDs, and evidence kinds; app-supplied
   assertion text only with `report.app_names = true`.
 - Usernames appear only as `user_hash` (§6.2), salted with the machine ID.
+- Recording (§6.10) is off by default. It keeps, for weeks, when each
+  session was used and how much was typed per minute (counts only), so its
+  files are admin-only; operators should tell users before turning it on.
 - Nothing is sent anywhere until a webhook or MQTT broker is configured, and
   nothing listens on the network until `[api] listen` is.
 - No permission-prompting APIs (no Accessibility, Input Monitoring or Screen
@@ -1119,6 +1185,8 @@ internal/config/          TOML schema, presets, validation, user/system paths, m
 internal/daemon/          engine (probe → workload filter → presence, per session),
                           daemon loop, HTTP API, access control, agent endpoint, Windows agent spawner
 internal/history/         transition log and "used since T?" query
+internal/learn/           logistic model over recorded signals, its replay (§6.10)
+internal/record/          the detailed recording (§6.10)
 internal/power/           time asleep, boot time, shutdown and wake detection; shutting down and sleeping
 internal/apitoken/        named API tokens with scopes
 internal/apitls/          the TCP listener's certificate and client pinning

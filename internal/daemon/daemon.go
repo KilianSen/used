@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -22,12 +23,14 @@ import (
 	"github.com/KilianSen/used/internal/config"
 	"github.com/KilianSen/used/internal/history"
 	"github.com/KilianSen/used/internal/ipc"
+	"github.com/KilianSen/used/internal/learn"
 	"github.com/KilianSen/used/internal/metrics"
 	"github.com/KilianSen/used/internal/mqtt"
 	"github.com/KilianSen/used/internal/notify"
 	"github.com/KilianSen/used/internal/osession"
 	"github.com/KilianSen/used/internal/power"
 	"github.com/KilianSen/used/internal/presence"
+	"github.com/KilianSen/used/internal/record"
 	"github.com/KilianSen/used/internal/sense"
 	"github.com/KilianSen/used/internal/sysdir"
 	"github.com/KilianSen/used/internal/webhook"
@@ -95,11 +98,131 @@ type Daemon struct {
 
 	stepMu    sync.Mutex // one tick at a time: the main loop and API handlers
 	ignoredAt time.Time  // ignored input last recorded
+	rec       *record.Recorder
+	learnMu   sync.Mutex
+	learned   *learn.Model // trained from the recordings; advises only
 
 	mu   sync.RWMutex
 	last Snapshot
 	smp  metrics.Sample
 	stop context.CancelFunc
+}
+
+// RecordDir is where [record] writes: in the system dir, or the user's
+// config dir.
+func RecordDir(system bool) (string, error) {
+	if system {
+		return filepath.Join(config.SystemDir(), "record"), nil
+	}
+	// On Windows the local app data: the config dir roams, and weeks of
+	// recordings have no business on a profile server.
+	if dir := os.Getenv("LOCALAPPDATA"); runtime.GOOS == "windows" && dir != "" {
+		return filepath.Join(dir, "used", "record"), nil
+	}
+	dir, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(dir, "used", "record"), nil
+}
+
+// openRecorder starts recording if the config asks for it.
+func openRecorder(cfg config.Config, log *slog.Logger) (*record.Recorder, error) {
+	if !cfg.Record.Enabled {
+		return nil, nil
+	}
+	dir, err := RecordDir(cfg.System)
+	if err != nil {
+		return nil, err
+	}
+	create := func(p string) error { return os.WriteFile(p, nil, 0o600) }
+	if cfg.System {
+		create = func(p string) error { return sysdir.WritePrivate(p, nil) }
+	}
+	return record.Open(dir, cfg.Record.Keep, create, func(err error) { log.Warn("recording", "err", err) })
+}
+
+// recordTick writes what the sources saw, if recording.
+func (d *Daemon) recordTick(snap Snapshot) {
+	if d.rec == nil {
+		return
+	}
+	lines := make([]record.Line, 0, len(snap.Sources))
+	for _, s := range snap.Sources {
+		lines = append(lines, record.Line{At: s.Reading.At, Session: s.Session, UserHash: s.UserHash,
+			State: s.Status.State, Reasons: s.Status.Reasons, Machine: snap.Status.State,
+			Override: snap.Status.Override.Mode, Workloads: len(d.reg.Leases()), Filtered: s.Filtered, Reading: s.Reading})
+	}
+	if err := d.rec.Add(lines); err != nil {
+		d.log.Warn("recording", "err", err)
+	}
+}
+
+// trainLoop retrains the shadow model from the recordings now and then
+// daily, until ctx ends.
+func (d *Daemon) trainLoop(ctx context.Context) {
+	dir, err := RecordDir(d.cfg.System)
+	if err != nil {
+		return
+	}
+	for {
+		var lines []record.Line
+		err := record.Read(dir, func(l record.Line) error { lines = append(lines, l); return nil })
+		if err != nil {
+			d.log.Warn("some recordings can't be read; learning from the rest", "err", err)
+		}
+		if len(lines) > 0 {
+			now := time.Now()
+			m := learn.Fit(learn.Samples(lines, time.Local, d.cfg.Presence.IdleAfter, learn.Horizon), now)
+			d.learnMu.Lock()
+			d.learned = m
+			d.learnMu.Unlock()
+			if m != nil {
+				d.log.Info("learned from the recordings", "breaks", int(m.Breaks))
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(24 * time.Hour):
+		}
+	}
+}
+
+// Guess is the shadow model's estimate for a source on a break.
+type Guess struct {
+	Session string               `json:"session,omitempty"` // "" = the daemon's own probe
+	Back    float64              `json:"back"`              // probability of input within learn.Horizon
+	Why     []learn.Contribution `json:"why"`
+}
+
+// Learned is what `used explain` shows of the shadow model.
+type Learned struct {
+	Breaks  float64   `json:"breaks"` // learned from
+	Trained time.Time `json:"trained"`
+	Enough  bool      `json:"enough"` // learn.MinBreaks or more
+	Guesses []Guess   `json:"guesses,omitempty"`
+}
+
+// learnedNow estimates, for each source on a break, how likely input comes
+// back. It changes nothing; nil if there is no model.
+func (d *Daemon) learnedNow(snap Snapshot) *Learned {
+	d.learnMu.Lock()
+	m := d.learned
+	d.learnMu.Unlock()
+	if m == nil {
+		return nil
+	}
+	out := &Learned{Breaks: m.Breaks, Trained: m.Trained, Enough: m.Breaks >= learn.MinBreaks}
+	for _, s := range snap.Sources {
+		r := s.Reading
+		if r.Source == sense.SourceNone || r.Idle < d.cfg.Presence.IdleAfter || s.Status.State == presence.Active {
+			continue
+		}
+		x := learn.X(record.Line{At: r.At, Reading: r}, time.Local)
+		out.Guesses = append(out.Guesses, Guess{Session: s.Session, Back: math.Round(m.P(x)*100) / 100, Why: m.Why(x)})
+	}
+	return out
 }
 
 // openHistory loads the history kept on disk (system dir, or the user's
@@ -202,6 +325,19 @@ func (d *Daemon) Run(ctx context.Context) error {
 		if d.token, err = loadToken(); err != nil {
 			return fmt.Errorf("api token: %w", err)
 		}
+	}
+	if rec, err := openRecorder(d.cfg, d.log); err != nil {
+		d.log.Warn("not recording", "err", err)
+	} else if rec != nil {
+		d.rec = rec
+		defer func() { // API handlers may still be ticking
+			d.stepMu.Lock()
+			defer d.stepMu.Unlock()
+			d.rec.Close()
+			d.rec = nil
+		}()
+		d.log.Info("recording", "keep", d.cfg.Record.Keep)
+		go d.trainLoop(ctx)
 	}
 	ln, err := ipc.Listen(d.cfg.SocketPath(), d.cfg.System)
 	if err != nil {
@@ -310,6 +446,7 @@ func (d *Daemon) step() {
 	d.stepMu.Lock()
 	defer d.stepMu.Unlock()
 	snap := d.engine.Tick()
+	d.recordTick(snap)
 	d.mu.Lock()
 	d.last = snap
 	d.mu.Unlock()
