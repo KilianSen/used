@@ -113,7 +113,7 @@ go build -o used ./cmd/used && ./used install
 ./used history --since 2h --exit-code   # anyone here? 0 no, 3 yes, 4 unknown
 ./used exec --tag job-7 -- ./render.sh
 ./used hold --for 2h     # I'm here, don't schedule
-./used tray              # menu-bar / tray icon with hold and release
+./used tray              # menu-bar / tray icon with hold and release (--background: detached)
 ```
 
 Config: `used config` prints the paths and the effective config. The
@@ -141,6 +141,11 @@ load in machine units too (`cpu_cores`, `mem_bytes`, `gpu_mem_bytes`).
 Desktop notifications (workload started here, welcome back, holds) are
 `[notify] enabled = true`. With the system service they appear in every
 session through its agent.
+
+To try new ways of telling whether someone is there, `[record] enabled =
+true` keeps a detailed, admin-only recording (30 days). A small model learns
+from it which signals mean someone is still there; it only advises (`used
+explain`), and `used learn eval` shows whether it would have guessed better.
 
 See [DESIGN.md](DESIGN.md) for the model, architecture, payload, API,
 config reference and what is not built yet.

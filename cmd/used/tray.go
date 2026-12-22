@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image/color"
 	"os"
@@ -26,10 +27,14 @@ var stateColor = map[string]color.RGBA{
 // All UI lives in internal/tray; this file only maps events to menus.
 func cmdTray(cfg config.Config, args []string) error {
 	fs := flags("tray")
-	bg := fs.Bool("background", false, "detach from the console (Windows autostart)")
+	bg := fs.Bool("background", false, "run detached from the terminal and return at once")
 	_ = fs.Parse(args)
 	if *bg {
-		background()
+		if err := detach("tray"); errors.Is(err, errDetached) {
+			return nil
+		} else if err != nil {
+			return err
+		}
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()

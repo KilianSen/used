@@ -73,6 +73,12 @@ type Config struct {
 		MaxAge time.Duration `toml:"max_age"` // how far back a request may go
 		Force  bool          `toml:"force"`   // override apps and inhibitors that object
 	} `toml:"restore"`
+	// Record keeps a detailed log of what the daemon saw, to try new ways
+	// of telling whether someone is there (`used learn eval`). Off by default.
+	Record struct {
+		Enabled bool          `toml:"enabled"`
+		Keep    time.Duration `toml:"keep"` // days older than this are deleted
+	} `toml:"record"`
 	Webhook []webhook.Config `toml:"webhook"`
 	MQTT    mqtt.Config      `toml:"mqtt"`
 	Notify  notify.Config    `toml:"notify"`
@@ -100,6 +106,7 @@ func Default(preset string) (Config, error) {
 	c.Report.Heartbeat = time.Minute
 	c.MQTT.QoS = 1
 	c.Restore.Grace, c.Restore.MaxAge = time.Minute, 24*time.Hour
+	c.Record.Keep = 30 * 24 * time.Hour
 
 	switch preset {
 	case "", "balanced":
@@ -178,6 +185,9 @@ func (c Config) validate() error {
 		if a != "shutdown" && a != "sleep" {
 			return fmt.Errorf("restore.allow: want shutdown or sleep, got %q", a)
 		}
+	}
+	if c.Record.Keep < 24*time.Hour || c.Record.Keep > 90*24*time.Hour {
+		return errors.New("record.keep must be between 24h and 90 days (2160h)")
 	}
 	for _, a := range c.API.Listen {
 		if _, port, err := net.SplitHostPort(a); err != nil || port == "" {
