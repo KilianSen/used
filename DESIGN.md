@@ -94,6 +94,37 @@ tell, the report says so through `input_source`.
 | Windows | Low-level keyboard/mouse hooks that drop `LLKHF_INJECTED` / `LLMHF_INJECTED` events. Until the first hooked event, `GetLastInputInfo` seeds the clock (counts injected input) | `hid`; `os_idle` while seeded | logons and unlocks only (`session`) |
 | Linux   | In order: raw evdev (`linux_raw_input = true`, per-user daemon only; needs the `input` group) → Mutter `IdleMonitor` (GNOME) → X11 screensaver extension (X11 only; counts XTEST) → logind `IdleHint` | `hid` / `compositor` / `x11` / `logind` | raw evdev on all devices, as root (`hid`); none → `none` |
 
+**Game controllers** count as input. Windows: XInput and the joystick API,
+polled 10 times a second while one is connected (they don't appear in the
+input hooks). Linux: evdev. macOS: not read (**planned**). Sticks never rest
+quite still, so an axis counts only after moving an eighth of its range;
+motion sensors in controllers are skipped.
+
+**Input that may not be a person** (`filter_motion`, default `true`). Where
+the source tells keys and clicks from movement (`presence.input`):
+
+- An `unused` machine becomes `active` on a key, a click, the wheel, a touch
+  or a controller, but on movement alone only after 3 s of it within a
+  minute. A bumped desk stays `unused` (reason `brief_motion`).
+- 30 min of movement without any of those is a mouse on a shiny or shaking
+  surface, not someone working: `unused` (reason `motion_only`).
+
+Both are still recorded as ignored input (§6.8), so a restore (§6.9) is
+refused. Sources that only give an idle time are never doubted, unless the
+system daemon saw the same input on the devices (Linux). Input that the
+counts miss, like a key remapper's virtual keyboard, is trusted.
+
+**Typing over SSH** is seen on Linux and macOS: the last read of a terminal
+that belongs to a shell under `sshd`, `mosh-server` or `tailscaled` (also
+`dropbear` on Linux). An open connection without typing, and commands run
+over SSH without a terminal, don't show up. With `count_ssh_input = true` it
+makes the machine `active` like other input (reason `ssh_input`), also when
+the screen is locked or nobody is logged in there. By default it is only
+recorded as ignored input. So is opening a remote shell, because the first
+seconds of typing can't be told from what programs read by themselves; that
+includes `ssh -tt`, which jobs should avoid. Linux notes terminal reads in
+steps of 8 s. Not available on Windows.
+
 Raw evdev skips virtual devices (uinput, i.e. injected input) and rescans
 `/dev/input` every 5 s, so devices that appear later (Bluetooth, USB after
 resume) are picked up. **Planned**: `ext-idle-notify-v1` for wlroots/KDE
@@ -112,20 +143,36 @@ detected (**planned**, best effort: screen sharing / `ARDAgent`).
 Evaluated only while in `active`/`present`. Each signal is attributed to a PID
 wherever the OS allows it, so ignore rules (§4) can filter it.
 
-| Signal (kind)                  | macOS | Windows | Linux |
-|--------------------------------|-------|---------|-------|
-| Fullscreen / exclusive 3D / presentation (`fullscreen`) | — | `SHQueryUserNotificationState` (`QUNS_BUSY`, `QUNS_RUNNING_D3D_FULL_SCREEN`, `QUNS_PRESENTATION_MODE`) + foreground window PID | — |
-| Display/idle assertions (`assertion`) | IOPMAssertions that keep the display awake, per PID (`IOPMCopyAssertionsByProcess`) | — | logind `idle` block inhibitors, per PID |
-| Audio playback (`audio`)       | CoreAudio process objects (macOS 14+), per PID | — | `pactl` sink inputs (PulseAudio / PipeWire), per PID |
-| Microphone in use (`camera_mic`) | CoreAudio process input (macOS 14+), per PID | — | `pactl` source outputs, per PID |
+| Signal (kind) | macOS | Windows | Linux |
+|---------------|-------|---------|-------|
+| Fullscreen / exclusive 3D / presentation (`fullscreen`) | — | `SHQueryUserNotificationState` + foreground window PID | X11: `_NET_WM_STATE_FULLSCREEN` of the active window |
+| Display/idle assertions (`assertion`) | IOPMAssertions that keep the display awake, per PID | — | logind `idle` block inhibitors, per PID |
+| Audio playback (`audio`) | CoreAudio process objects (macOS 14+), per PID | WASAPI sessions with audible sound, per PID | `pactl` sink inputs, per PID |
+| Microphone or camera in use (`camera_mic`) | microphone: CoreAudio process input (macOS 14+) | microphone: WASAPI capture sessions; camera: the usage record behind the privacy indicator, while the app runs | microphone: `pactl` source outputs; camera: who has `/dev/video*` open |
+| The app in front is busy (`foreground`) | owner of the front window | foreground window | X11 only |
+| USB device plugged in (`device`) | IORegistry | present USB devices | sysfs |
+| Bluetooth device connected (`bluetooth`) | input devices only (IORegistry) | paired devices, classic and LE | BlueZ |
 
-**Planned**: Windows audio (WASAPI sessions), camera detection on all OSes,
-Windows power requests, X11 fullscreen on Linux, foreground GPU use,
-allow-listed apps.
+- `foreground` means at least 20% of one core over 5 s. Its weight is 0 except
+  in `lenient`: a busy app proves little about a person. Only the PID is used,
+  never the title.
+- `device` and `bluetooth` count for 2 min after something new turns up: a
+  phone or watch coming into range, a headset switched on, a dock. Something
+  that was there within the last 10 min doesn't count again (a flaky cable, a
+  KVM switch, the edge of radio range), nor does what appears within 30 s of a
+  start or a wake.
+- With the display off (`presence.display`), only `camera_mic` counts: nobody
+  is watching, but a call may go on. A closed lid without another screen is a
+  display that is off.
+
+**Planned**: Windows power requests, camera and controllers on macOS, phones
+and watches over Bluetooth on macOS (needs a permission), foreground GPU use,
+allow-listed apps, active window and fullscreen on Wayland.
 
 Evidence without a PID is weighted by `unattributed` (0 in `balanced`, so
-ignored). The system probe (no agent) only sees system-wide signals: logind
-inhibitors (Linux) and display assertions (macOS).
+ignored), except `device` and `bluetooth`, which no workload can cause. The
+system probe (no agent) only sees system-wide signals: logind inhibitors,
+display, lid and devices (Linux), display assertions, lid and devices (macOS).
 
 ### 2.5 Timers and hysteresis
 
@@ -137,8 +184,8 @@ inhibitors (Linux) and display assertions (macOS).
 | `evidence_hold` | `30s`   | Evidence keeps counting this long after it was last seen (anti-flap: a gap between songs or a window switch doesn't drop `present`). |
 
 Lock and session switch go straight to `unused` (`lock_is_unused`, default
-`true`). System sleep does too (§3). Hardware input always goes straight to
-`active`. Display sleep on its own is not detected.
+`true`). System sleep does too (§3). Hardware input goes straight to `active`,
+unless it looks like a bump (§2.3).
 
 `unused_after` also acts as a grace period: for that long after the last
 input the machine is `present` even without evidence (reason
@@ -159,8 +206,8 @@ history (§6.8).
 ### 2.7 Confidence
 
 Each state comes with `confidence ∈ [0,1]` and `reasons[]`. Confidence is the
-trust in the input source (`hid` 1.0, `compositor` 0.9, `x11` and `os_idle`
-0.8, `logind` and `session` 0.5, `none` 0.3); for `present` held by evidence
+trust in the input source (`hid` 1.0, `compositor` 0.9, `x11`, `os_idle` and
+`ssh` 0.8, `logind` and `session` 0.5, `none` 0.3); for `present` held by evidence
 it is multiplied by the strongest evidence weight. Overrides, locks and
 `no_session` report 1. Receivers can apply their own threshold.
 
@@ -170,7 +217,7 @@ it is multiplied by the strongest evidence weight. Overrides, locks and
 |------------|-------------------------------------------------------------------------------|
 | `strict`   | Hardware input only: no evidence, `unused_after = present_max = idle_after` (no `present` state). |
 | `balanced` | Default. Attributable evidence (weights in §7), `unattributed = 0`, `present_max = 45m`. |
-| `lenient`  | Also unattributable evidence (`unattributed = 0.5`), `present_max = 2h`.     |
+| `lenient`  | Also unattributable evidence (`unattributed = 0.5`) and a busy app in front (`foreground = 0.4`), `present_max = 2h`. |
 
 Any key set in the config overrides the preset.
 
@@ -544,6 +591,12 @@ and the first line of `GET /v1/events` are payloads with `event: "status"`
   answer "used since T?" from any single payload.
 - `presence.input_source`, `locked`, `remote`, `evidence` describe the
   machine that decided the state (the system probe or the winning session).
+- `presence.input`: the last minute's input of that machine, where the source
+  tells: `keys`, `clicks` (buttons, wheel, touch), `controller`,
+  `motion_seconds`, `active_seconds`, `window_switches`. Counts only, never
+  which key or window.
+- `presence.display` (`on`, `off`) and `presence.lid` (`open`, `closed`),
+  where known.
 - `presence.sessions[]`: one entry per connected session agent (system
   daemon only; absent otherwise).
 - `user_hash`: the first 16 hex digits of SHA-256(machine ID, username):
@@ -551,7 +604,8 @@ and the first line of `GET /v1/events` are payloads with `event: "status"`
   are never sent.
 - `reasons` are kinds (`input`, `recent_input`, `fullscreen`, `audio`,
   `assertion`, `camera_mic`, `idle`, `locked`, `no_session`,
-  `no_input_since_unused`, `present_max`, `remote_session`,
+  `foreground`, `device`, `bluetooth`, `ssh_input`, `brief_motion`,
+  `motion_only`, `no_input_since_unused`, `present_max`, `remote_session`,
   `no_input_source`, `override:hold`, `override:release`), never app names.
   `evidence[].detail` is a fixed string (`d3d`, `microphone`, …) except for
   assertions, whose app-supplied text (which may name what's playing) is
@@ -793,8 +847,8 @@ GET /v1/history?since=2h          (or an RFC 3339 time; empty = as far back as r
   one's time, so the log stays ordered. While entries lie in the future, no
   window is complete, and use among them counts.
 - `ignored_input: true` means someone gave input that the settings don't
-  count as use: over a remote session, at a locked screen, or during a
-  `release`. It doesn't change `used`.
+  count as use: over a remote session or SSH, at a locked screen, during a
+  `release`, or a bump. It doesn't change `used`.
 - `used history --exit-code` is meant for shutdown scripts: 0 nobody used
   it, 3 used, 4 unknown (not complete and not used), 1 daemon not running.
   Anything but 0 means "don't power off".
@@ -850,8 +904,9 @@ object; that ends in `failed` with the reason. On macOS a shutdown needs
 Limits:
 
 - Not detected: someone who wakes or switches on the machine around T but
-  never touches it (the warning is for them), and people on SSH: give their
-  work a workload.
+  never touches it (the warning is for them), and typing over SSH on Windows.
+- An SSH shell opened or typed in on the machine since T blocks a restore. Ask for it
+  over the API or without a terminal (`ssh host used restore …`).
 - T comes from the caller's clock. Waking from sleep takes a second or two,
   so with a caller's clock that runs ahead, T can fall after the wake and
   the answer is `nothing`. Send a time a few seconds before the packet.
@@ -885,10 +940,12 @@ present_max        = "45m"
 evidence_hold      = "30s"
 lock_is_unused     = true
 count_remote_input = false
+count_ssh_input    = false         # typing in an SSH shell counts as use (Linux, macOS)
+filter_motion      = true          # doubt input that is only movement (§2.3)
 linux_raw_input    = false         # per-user daemon on Linux: read /dev/input (needs `input` group)
 logon_is_input     = "auto"        # system daemon on Windows: auto | always | never (§3.2)
 unattributed       = 0.0           # weight multiplier for evidence without a PID; 0 ignores it
-signals = { fullscreen = 1.0, camera_mic = 1.0, audio = 0.7, assertion = 0.6 }  # 0 disables
+signals = { fullscreen = 1.0, camera_mic = 1.0, audio = 0.7, assertion = 0.6, device = 0.3, bluetooth = 0.3, foreground = 0 }  # 0 disables
 
 [[ignore]]                         # none by default; see §4.3
 cgroup = "/kubepods.slice/**"
@@ -1160,9 +1217,9 @@ Done (v0.4.0):
 
 Not yet (planned):
 
-- Evidence: Windows audio (WASAPI), camera, Windows power requests, Linux
-  fullscreen, foreground GPU, allow-listed apps; ext-idle-notify on
-  wlroots/KDE; macOS remote-desktop detection; display sleep.
+- Evidence: Windows power requests, foreground GPU, allow-listed apps; active
+  window on Wayland; ext-idle-notify on wlroots/KDE; on macOS controllers,
+  camera and remote-desktop detection.
 - Workloads: cgroup/Job Object tracking
   for `used exec`, lease matches by cgroup or `job_object`, `publisher` /
   `parent` / `job_object` rules.
@@ -1180,7 +1237,7 @@ Deviations from the original design:
   than a string.
 - Reasons carry evidence kinds, never app names; `app_names` only gates the
   assertion text in `evidence[]`.
-- No `agent: "none"` field and no SSH/TTY-based headless presence: without
+- No `agent: "none"` field and no separate headless mode: without
   an agent the system probe of §3.2 decides.
 - Metrics are sampled per heartbeat, not on their own interval; GPU load is
   one number per bucket plus a `gpus[]` list, not per-GPU buckets.

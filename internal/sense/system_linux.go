@@ -15,12 +15,15 @@ import (
 type linuxSystemProbe struct {
 	raw    *evdev
 	system *dbus.Conn
+	in     rhythm
+	around surroundings
 }
 
 func newSystemProbe(Options) (Probe, error) {
 	p := &linuxSystemProbe{}
-	p.raw, _ = startEvdev()        // keeps rescanning for devices even if none yet
+	p.raw, _ = startEvdev(&p.in)   // keeps rescanning for devices even if none yet
 	p.system, _ = dbus.SystemBus() // shared; reconnects if dbus restarts
+	p.around = newSurroundings(p.system)
 	return p, nil
 }
 
@@ -33,10 +36,9 @@ func (p *linuxSystemProbe) Read() (Reading, error) {
 	// report no source rather than logind's IdleHint: a desktop that never
 	// sets it (or an auto-logon before it does) would read as someone typing.
 	// Session agents still report input from inside their sessions.
-	if p.raw.usable() && p.raw.seen() {
-		r.Idle, r.Source = p.raw.idle(), SourceHID
-	}
+	p.raw.read(&r)
 	r.Evidence = logindInhibitors(p.system)
+	p.around.read(p.system, &r)
 	return r, nil
 }
 

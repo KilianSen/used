@@ -6,6 +6,7 @@ package macos
 
 import (
 	"fmt"
+	"runtime"
 	"sync"
 
 	"github.com/ebitengine/purego"
@@ -29,13 +30,17 @@ var (
 	arrayAt       func(a uintptr, i int) uintptr
 	stringToBytes func(s uintptr, buf *byte, size int, enc uint32) bool
 	typeID        func(ref uintptr) uintptr
-	stringTypeID  uintptr
+	poolPush      func() uintptr
+	poolPop       func(pool uintptr)
+
+	stringTypeID, boolTypeID, numberTypeID uintptr
 )
 
 const (
 	utf8   = 0x08000100 // kCFStringEncodingUTF8
 	sInt64 = 4          // kCFNumberSInt64Type
 	fwRoot = "/System/Library/Frameworks/"
+	objc   = "/usr/lib/libobjc.A.dylib"
 )
 
 // Load opens the frameworks once. Safe to call repeatedly.
@@ -64,9 +69,18 @@ func Load() error {
 		reg(&arrayAt, "CFArrayGetValueAtIndex")
 		reg(&stringToBytes, "CFStringGetCString")
 		reg(&typeID, "CFGetTypeID")
-		var strType func() uintptr
-		reg(&strType, "CFStringGetTypeID")
-		stringTypeID = strType()
+		for name, id := range map[string]*uintptr{"CFStringGetTypeID": &stringTypeID, "CFBooleanGetTypeID": &boolTypeID, "CFNumberGetTypeID": &numberTypeID} {
+			var get func() uintptr
+			reg(&get, name)
+			*id = get()
+		}
+		h, err := purego.Dlopen(objc, purego.RTLD_LAZY|purego.RTLD_GLOBAL)
+		if err != nil {
+			loadErr = fmt.Errorf("load libobjc: %w", err)
+			return
+		}
+		purego.RegisterLibFunc(&poolPush, h, "objc_autoreleasePoolPush")
+		purego.RegisterLibFunc(&poolPop, h, "objc_autoreleasePoolPop")
 	})
 	return loadErr
 }
@@ -77,6 +91,17 @@ func Func(fn any, lib uintptr, name string) { purego.RegisterLibFunc(fn, lib, na
 // Str makes a CFString that lives for the life of the process (for keys).
 func Str(s string) uintptr { return createString(0, s, utf8) }
 
+// Pool frees whatever the frameworks autorelease until the returned func is
+// called. Go's threads have no pool of their own, so it would pile up.
+func Pool() (drain func()) {
+	runtime.LockOSThread() // pools belong to a thread
+	pool := poolPush()
+	return func() {
+		poolPop(pool)
+		runtime.UnlockOSThread()
+	}
+}
+
 func Release(ref uintptr) {
 	if ref != 0 {
 		release(ref)
@@ -84,13 +109,21 @@ func Release(ref uintptr) {
 }
 
 func Get(d, key uintptr) uintptr  { return dictGet(d, key) }
-func Bool(b uintptr) bool         { return b != 0 && boolValue(b) }
 func Len(a uintptr) int           { return arrayCount(a) }
 func At(a uintptr, i int) uintptr { return arrayAt(a, i) }
 
+// Bool is false for NULL and anything that is neither boolean nor number.
+func Bool(b uintptr) bool {
+	if b != 0 && typeID(b) == boolTypeID {
+		return boolValue(b)
+	}
+	return Int(b) != 0
+}
+
+// Int is 0 for NULL and anything that isn't a number.
 func Int(n uintptr) int64 {
 	var v int64
-	if n != 0 {
+	if n != 0 && typeID(n) == numberTypeID {
 		numberValue(n, sInt64, &v)
 	}
 	return v

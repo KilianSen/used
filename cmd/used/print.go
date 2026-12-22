@@ -58,6 +58,17 @@ func printStatus(s presence.Status, m *metrics.Sample, leases []workload.Lease) 
 	fmt.Printf("%s  since %s · confidence %.2f\n", badge(s.State), s.Since.Local().Format("15:04:05"), s.Confidence)
 	row("input", fmt.Sprintf("idle %s via %s", time.Duration(s.IdleSeconds)*time.Second, s.InputSource))
 	row("why", strings.Join(s.Reasons, ", "))
+	if in := s.Input; in != nil && in.ActiveSeconds > 0 {
+		row("rhythm", fmt.Sprintf("last minute: %d keys, %d clicks, %d controller, mouse moving %d s",
+			in.Keys, in.Clicks, in.Controller, in.MotionSeconds))
+	}
+	if s.Display != "" {
+		screen := s.Display
+		if s.Lid != "" {
+			screen += ", lid " + s.Lid
+		}
+		row("display", screen)
+	}
 	if s.State == presence.Unused && s.LastUsed != nil {
 		row("last used", fmt.Sprintf("%s (%s ago)", s.LastUsed.Local().Format("Jan 2 15:04:05"), ago(*s.LastUsed)))
 	}

@@ -39,6 +39,9 @@ var (
 const (
 	whKeyboardLL     = 13
 	whMouseLL        = 14
+	wmKeyDown        = 0x100
+	wmSysKeyDown     = 0x104
+	wmMouseMove      = 0x200
 	llkhfInjected    = 0x10
 	llmhfInjected    = 0x01
 	smRemoteSession  = 0x1000
@@ -70,20 +73,34 @@ type winMsg struct {
 type winProbe struct {
 	lastHW atomic.Int64 // unix nanos of last hardware input
 	seeded atomic.Bool  // lastHW still comes from GetLastInputInfo
+	hooked atomic.Bool  // both hooks are in place: in tells keys from movement
+
+	in      rhythm
+	media   media
+	front   foreground
+	devices arrivals
+	radio   arrivals
+	done    chan struct{}
 }
 
 func newProbe(Options) (Probe, error) {
-	p := &winProbe{}
+	p := &winProbe{done: make(chan struct{}),
+		devices: arrivals{kind: KindDevice, list: usbDevices}, radio: arrivals{kind: KindBluetooth, list: bluetoothDevices}}
 	if idle, ok := osIdle(); ok {
 		p.lastHW.Store(time.Now().Add(-idle).UnixNano())
 		p.seeded.Store(true)
 	}
+	watchPower()
 	go p.hookLoop()
+	go p.media.run(p.done)
+	go watchControllers(p.done, func() { p.touch(inputController) })
 	return p, nil
 }
 
-func (p *winProbe) touch() {
-	p.lastHW.Store(time.Now().UnixNano())
+func (p *winProbe) touch(k inputKind) {
+	now := time.Now()
+	p.in.add(k, 1, now)
+	p.lastHW.Store(now.UnixNano())
 	p.seeded.Store(false)
 }
 
@@ -96,20 +113,29 @@ func (p *winProbe) hookLoop() {
 	}
 	kb := windows.NewCallback(func(code, w uintptr, ev *kbdLL) uintptr {
 		if int32(code) >= 0 && ev.Flags&llkhfInjected == 0 {
-			p.touch()
+			k := inputMotion // a release or a repeat isn't another key press
+			if w == wmKeyDown || w == wmSysKeyDown {
+				k = inputKey
+			}
+			p.touch(k)
 		}
 		return next(code, w, unsafe.Pointer(ev))
 	})
 	ms := windows.NewCallback(func(code, w uintptr, ev *mouseLL) uintptr {
 		if int32(code) >= 0 && ev.Flags&llmhfInjected == 0 {
-			p.touch()
+			k := inputClick // buttons and wheel
+			if w == wmMouseMove {
+				k = inputMotion
+			}
+			p.touch(k)
 		}
 		return next(code, w, unsafe.Pointer(ev))
 	})
 
 	mod, _, _ := pGetModuleHandle.Call(0)
-	pSetWindowsHookEx.Call(whKeyboardLL, kb, mod, 0)
-	pSetWindowsHookEx.Call(whMouseLL, ms, mod, 0)
+	h1, _, _ := pSetWindowsHookEx.Call(whKeyboardLL, kb, mod, 0)
+	h2, _, _ := pSetWindowsHookEx.Call(whMouseLL, ms, mod, 0)
+	p.hooked.Store(h1 != 0 && h2 != 0)
 
 	var m winMsg
 	for {
@@ -130,13 +156,22 @@ func (p *winProbe) Read() (Reading, error) {
 	} else {
 		r.Source = SourceNone
 	}
+	r.Display, r.Lid = display(), lid()
 	if ev, ok := fullscreen(); ok {
 		r.Evidence = append(r.Evidence, ev)
+	}
+	if !r.Locked {
+		r.Evidence = append(r.Evidence, p.front.observe(foregroundPID(), now, &p.in, cpuSeconds)...)
+	}
+	r.Evidence = append(append(r.Evidence, p.media.evidence(now)...), p.devices.evidence(now)...)
+	r.Evidence = append(r.Evidence, p.radio.evidence(now)...)
+	if p.hooked.Load() && !p.seeded.Load() {
+		r.Input = p.in.last(now)
 	}
 	return r, nil
 }
 
-func (p *winProbe) Close() error { return nil }
+func (p *winProbe) Close() error { close(p.done); return nil }
 
 func osIdle() (time.Duration, bool) {
 	info := struct{ Size, Time uint32 }{Size: 8}
@@ -175,9 +210,13 @@ func fullscreen() (Evidence, bool) {
 	if detail == "" {
 		return Evidence{}, false
 	}
+	return Evidence{Kind: KindFullscreen, PID: foregroundPID(), Detail: detail}, true
+}
+
+func foregroundPID() int {
 	var pid uint32
 	if hwnd, _, _ := pGetForegroundWindow.Call(); hwnd != 0 {
 		pGetWindowThreadPID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 	}
-	return Evidence{Kind: KindFullscreen, PID: int(pid), Detail: detail}, true
+	return int(pid)
 }

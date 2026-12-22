@@ -15,6 +15,7 @@ const (
 	SourceOS         = "os_idle"    // OS idle counter; counts injected input
 	SourceLogind     = "logind"     // coarse IdleHint from the session manager
 	SourceSession    = "session"    // only logon/unlock times (Windows service without an agent)
+	SourceSSH        = "ssh"        // typing in a remote shell
 	SourceNone       = "none"       // no usable input source
 )
 
@@ -24,6 +25,9 @@ const (
 	KindAssertion  = "assertion"  // app keeps the display awake (video, call, …)
 	KindAudio      = "audio"
 	KindCamera     = "camera_mic"
+	KindForeground = "foreground" // the app in front is busy
+	KindDevice     = "device"     // something was just plugged in
+	KindBluetooth  = "bluetooth"  // a Bluetooth device (phone, headset, …) just connected
 )
 
 // Evidence is a sign that someone may still be using the machine without
@@ -46,6 +50,30 @@ type Reading struct {
 	// daemon can see this; a per-user probe always runs inside a session.
 	NoSession bool       `json:"no_session,omitempty"`
 	Evidence  []Evidence `json:"evidence,omitempty"`
+
+	Input   *Input `json:"input,omitempty"`   // nil = this source doesn't tell
+	Display string `json:"display,omitempty"` // on | off, "" = not known
+	Lid     string `json:"lid,omitempty"`     // open | closed, "" = none or not known
+	// Terminal is when someone last typed in a remote shell (SSH). A shell
+	// without typing, or a command run over SSH, doesn't show up.
+	Terminal *time.Time `json:"terminal,omitempty"`
+	// Shell is when the newest remote shell was opened. Its first seconds of
+	// typing can't be told from what programs read by themselves.
+	Shell *time.Time `json:"shell,omitempty"`
+}
+
+func onOff(on bool) string {
+	if on {
+		return "on"
+	}
+	return "off"
+}
+
+func openClosed(open bool) string {
+	if open {
+		return "open"
+	}
+	return "closed"
 }
 
 // Options tune what a probe is allowed to use.

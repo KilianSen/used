@@ -31,6 +31,8 @@ type Config struct {
 	EvidenceHold     time.Duration      // evidence counts this long after last seen (debounce)
 	LockIsUnused     bool               // lock / session switch → unused immediately
 	CountRemoteInput bool               // treat RDP & co. as a local human
+	CountSSHInput    bool               // treat typing in an SSH shell as a human at work
+	FilterMotion     bool               // doubt input that is nothing but pointer movement
 	Weights          map[string]float64 // evidence kind → weight; 0 or missing = ignored
 	Unattributed     float64            // multiplier for evidence without a PID; 0 = ignored
 }
@@ -59,6 +61,9 @@ type Status struct {
 	Evidence    []sense.Evidence `json:"evidence,omitempty"`
 	Sessions    []SessionStatus  `json:"sessions,omitempty"` // per login session, from session agents
 	Trace       []string         `json:"trace,omitempty"`    // decision steps, for `used explain`
+	Input       *sense.Input     `json:"input,omitempty"`    // the last minute's input, where known
+	Display     string           `json:"display,omitempty"`  // on | off
+	Lid         string           `json:"lid,omitempty"`      // open | closed
 	// IgnoredInput is the latest input seen while unused that didn't change
 	// that: over a remote session, under a release, at a locked screen.
 	IgnoredInput time.Time `json:"-"`
@@ -97,6 +102,7 @@ var sourceTrust = map[string]float64{
 	sense.SourceOS:         0.8,
 	sense.SourceLogind:     0.5,
 	sense.SourceSession:    0.5,
+	sense.SourceSSH:        0.8,
 	sense.SourceNone:       0.3,
 }
 
@@ -108,14 +114,29 @@ type Machine struct {
 	evidence   []sense.Evidence
 	weight     float64
 	ov         Override
+	// motionSince: start of an unbroken stretch of nothing but movement.
+	motionSince time.Time
+	// rejected: input up to here was a bump, and stays one whatever else
+	// moves the state meanwhile.
+	rejected time.Time
 }
+
+const (
+	briefMotion = "brief_motion"
+	// minMotion: movement alone must last this many seconds (within a
+	// minute) to bring a machine out of unused. A bump doesn't.
+	minMotion = 3
+	// maxMotion: nobody moves a mouse this long without one click, scroll or
+	// key. A mouse on a vibrating or shiny surface does.
+	maxMotion = 30 * time.Minute
+)
 
 func New(cfg Config) *Machine { return &Machine{cfg: cfg, ov: Override{Mode: "none"}} }
 
 // LatchAfter makes only input after t count, as if the machine had been
 // unused until then. The system daemon calls it at start: it runs from boot,
 // and an idle counter that starts at boot must not read as someone typing.
-func (m *Machine) LatchAfter(t time.Time) { m.unusedAt = t }
+func (m *Machine) LatchAfter(t time.Time) { m.unusedAt, m.motionSince = t, time.Time{} }
 
 // SetOverride sets hold/release ("none" clears). A zero `for` lasts until cleared.
 func (m *Machine) SetOverride(mode string, now time.Time, d time.Duration, sticky bool) error {
@@ -143,7 +164,7 @@ func (m *Machine) Update(r sense.Reading) (s Status, changed bool) {
 	var trace []string
 	note := func(f string, a ...any) { trace = append(trace, fmt.Sprintf(f, a...)) }
 
-	if ev, w := m.weigh(r.Evidence); len(ev) > 0 {
+	if ev, w := m.weigh(r); len(ev) > 0 {
 		m.evidenceAt, m.evidence, m.weight = r.At, ev, w
 	}
 	held := !m.evidenceAt.IsZero() && r.At.Sub(m.evidenceAt) <= m.cfg.EvidenceHold
@@ -153,13 +174,33 @@ func (m *Machine) Update(r sense.Reading) (s Status, changed bool) {
 
 	lastInput := r.At.Add(-r.Idle)
 	usable := r.Source != sense.SourceNone && (!r.Remote || m.cfg.CountRemoteInput)
-	latched := usable && lastInput.After(m.unusedAt)
+	latched := usable && lastInput.After(m.unusedAt) && lastInput.After(m.rejected)
 	note("input: %s, idle %s, remote=%t → usable=%t", r.Source, r.Idle.Round(time.Second), r.Remote, usable)
 	note("latch: last input %s after last unused %s → %t", stamp(lastInput), stamp(m.unusedAt), latched)
 	note("evidence: %d kept (weight %.2f), held=%t", len(m.evidence), m.weight, held)
 
+	doubt := ""
+	switch {
+	case latched && m.cfg.FilterMotion:
+		if doubt = m.doubt(r); doubt == briefMotion {
+			m.rejected = lastInput
+		}
+	case !latched:
+		m.motionSince = time.Time{}
+	}
 	m.expireOverride(r.At, lastInput)
 	trust := sourceTrust[r.Source]
+
+	// Typing over SSH. It counts whatever the screen shows, but someone at
+	// the machine goes first.
+	var ssh time.Duration
+	sshNew := r.Terminal != nil && r.Terminal.After(m.unusedAt)
+	if sshNew {
+		ssh = max(0, r.At.Sub(*r.Terminal))
+		note("ssh: last typed %s ago, counts=%t", ssh.Round(time.Second), m.cfg.CountSSHInput)
+	}
+	atMachine := latched && doubt == "" && r.Idle < m.cfg.IdleAfter && !r.Locked
+	bySSH := sshNew && m.cfg.CountSSHInput && ssh < m.cfg.UnusedAfter && !atMachine
 
 	var state State
 	var reasons []string
@@ -169,6 +210,11 @@ func (m *Machine) Update(r sense.Reading) (s Status, changed bool) {
 		state, reasons, conf = Present, []string{"override:hold"}, 1
 	case m.ov.Mode == "release":
 		state, reasons, conf = Unused, []string{"override:release"}, 1
+	case bySSH:
+		state, reasons, conf = Present, []string{"ssh_input"}, sourceTrust[sense.SourceSSH]
+		if ssh < m.cfg.IdleAfter {
+			state = Active
+		}
 	case r.NoSession && !(usable && latched && r.Idle < m.cfg.UnusedAfter): // typing at the login screen still counts
 		state, reasons, conf = Unused, []string{"no_session"}, 1
 	case r.Locked && m.cfg.LockIsUnused:
@@ -179,6 +225,8 @@ func (m *Machine) Update(r sense.Reading) (s Status, changed bool) {
 		state, reasons = Unused, []string{"no_input_source"}
 	case !latched:
 		state, reasons = Unused, []string{"no_input_since_unused"}
+	case doubt != "":
+		state, reasons = Unused, []string{doubt}
 	case r.Idle < m.cfg.IdleAfter:
 		state, reasons = Active, []string{"input"}
 	case r.Idle < m.cfg.UnusedAfter:
@@ -202,6 +250,12 @@ func (m *Machine) Update(r sense.Reading) (s Status, changed bool) {
 	if state == Unused && r.Source != sense.SourceNone && lastInput.After(m.unusedAt) {
 		m.st.IgnoredInput = lastInput
 	}
+	if state == Unused && sshNew && r.Terminal.After(m.st.IgnoredInput) {
+		m.st.IgnoredInput = *r.Terminal
+	}
+	if state == Unused && r.Shell != nil && r.Shell.After(m.unusedAt) && r.Shell.After(m.st.IgnoredInput) {
+		m.st.IgnoredInput = *r.Shell
+	}
 	m.st.State = state
 	if state != Unused {
 		t := r.At
@@ -209,6 +263,10 @@ func (m *Machine) Update(r sense.Reading) (s Status, changed bool) {
 	}
 	m.st.IdleSeconds = int64(r.Idle / time.Second)
 	m.st.InputSource = r.Source
+	if bySSH && m.ov.Mode == "none" {
+		m.st.IdleSeconds, m.st.InputSource = int64(ssh/time.Second), sense.SourceSSH
+	}
+	m.st.Input, m.st.Display, m.st.Lid = r.Input, r.Display, r.Lid
 	m.st.Locked, m.st.Remote = r.Locked, r.Remote
 	m.st.Confidence = round2(conf)
 	m.st.Reasons = reasons
@@ -218,11 +276,37 @@ func (m *Machine) Update(r sense.Reading) (s Status, changed bool) {
 	return m.st, changed
 }
 
+// doubt says why input that looks new may not be a person; "" = it is one.
+// Only where the source tells keys and clicks from movement.
+func (m *Machine) doubt(r sense.Reading) string {
+	in := r.Input
+	switch {
+	case in == nil, in.ActiveSeconds == 0 && r.Idle < 50*time.Second, in.Deliberate():
+		// The second: input that the counts missed. They don't tell all.
+		m.motionSince = time.Time{}
+		return ""
+	case r.Idle >= m.cfg.IdleAfter:
+		m.motionSince = time.Time{} // it stopped
+	case m.motionSince.IsZero():
+		m.motionSince = r.At
+	}
+	if (m.st.State == Unused || m.st.State == "") && in.ActiveSeconds < minMotion {
+		return briefMotion
+	}
+	if !m.motionSince.IsZero() && r.At.Sub(m.motionSince) > maxMotion {
+		return "motion_only"
+	}
+	return ""
+}
+
 // weigh drops evidence the config doesn't trust and returns the strongest weight.
-func (m *Machine) weigh(in []sense.Evidence) (kept []sense.Evidence, best float64) {
-	for _, e := range in {
+func (m *Machine) weigh(r sense.Reading) (kept []sense.Evidence, best float64) {
+	for _, e := range r.Evidence {
+		if r.Display == "off" && !r.Remote && e.Kind != sense.KindCamera {
+			continue // nobody is watching; a call may go on
+		}
 		w := m.cfg.Weights[e.Kind]
-		if e.PID == 0 {
+		if e.PID == 0 && e.Kind != sense.KindDevice && e.Kind != sense.KindBluetooth { // those have no process
 			w *= m.cfg.Unattributed
 		}
 		if w > 0 {

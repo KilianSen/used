@@ -167,6 +167,12 @@ func (e *Engine) Tick() Snapshot {
 		ar := a.last
 		ar.Idle += now.Sub(a.at) // age the reading to now
 		ar.At = now
+		if ar.Input == nil && !ar.Remote && r.Source == sense.SourceHID && (r.Idle-ar.Idle).Abs() < 2*time.Second {
+			// The desktop only tells idle time, the system probe sees the
+			// devices: but only if both saw the same input. A key remapper or
+			// a software KVM types through a virtual device, which it skips.
+			ar.Input = r.Input
+		}
 		ar.Evidence = e.filter(slices.Clone(ar.Evidence), procs, &snap.Filtered)
 		st, _ := a.m.Update(ar)
 		sessions = append(sessions, presence.SessionStatus{
