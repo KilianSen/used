@@ -1,14 +1,16 @@
 package main
 
 import (
-	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/KilianSen/used/internal/config"
 	"github.com/KilianSen/used/internal/daemon"
 	"github.com/KilianSen/used/internal/history"
 )
+
+const restoreUsage = "usage: used restore --at T [--grace D] [--reason R] [--dry-run], or used restore status|cancel"
 
 // cmdRestore asks the system daemon to put the machine back into the state
 // it had at --at, e.g. before a wake packet (DESIGN.md §6.9).
@@ -25,28 +27,32 @@ func cmdRestore(cfg config.Config, args []string) error {
 	asJSON := fs.Bool("json", false, "print JSON")
 	_ = fs.Parse(args)
 	if fs.NArg() > 0 {
-		return fmt.Errorf("unexpected argument %q", fs.Arg(0))
+		return badUsage(restoreUsage, fmt.Sprintf("unexpected argument %q", fs.Arg(0)))
+	}
+	var when time.Time
+	if verb == "" {
+		if *at == "" {
+			return badUsage(restoreUsage, "")
+		}
+		var err error
+		if when, err = history.ParseSince(*at, time.Now()); err != nil {
+			return badUsage(restoreUsage, "--at: "+strings.TrimPrefix(err.Error(), "since: "))
+		}
 	}
 
 	c := dial(cfg)
 	var st daemon.RestoreStatus
-	switch {
-	case verb == "cancel":
+	switch verb {
+	case "cancel":
 		if err := c.delete("/v1/restore"); err != nil {
 			return err
 		}
 		fallthrough
-	case verb == "status":
+	case "status":
 		if err := c.get("/v1/restore", &st); err != nil {
 			return err
 		}
-	case *at == "":
-		return errors.New("usage: used restore --at T [--grace D] [--reason R] [--dry-run], or used restore status|cancel")
 	default:
-		when, err := history.ParseSince(*at, time.Now())
-		if err != nil {
-			return err
-		}
 		req := daemon.RestoreRequest{At: when, Reason: *reason, DryRun: *dry}
 		if *grace > 0 {
 			req.Grace = grace.String()

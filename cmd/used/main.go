@@ -93,6 +93,16 @@ type exitCode int
 
 func (e exitCode) Error() string { return fmt.Sprintf("exit %d", int(e)) }
 
+// badUsage prints what is wrong, if anything, and the usage to stderr, and
+// exits 2 (DESIGN.md §6.7).
+func badUsage(usage, problem string) error {
+	if problem != "" {
+		fmt.Fprintln(os.Stderr, "used:", problem)
+	}
+	fmt.Fprintln(os.Stderr, usage)
+	return exitCode(2)
+}
+
 func flags(name string) *flag.FlagSet { return flag.NewFlagSet("used "+name, flag.ExitOnError) }
 
 func cmdStatus(cfg config.Config, args []string) error {

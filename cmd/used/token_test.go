@@ -28,11 +28,14 @@ func TestCmdToken(t *testing.T) {
 	}
 	for _, args := range [][]string{
 		{}, {"nope"}, {"create"}, {"create", "x"}, {"create", "x", "y", "--scope", "read"},
-		{"create", "x", "--scope", "admin"}, {"revoke"}, {"revoke", "before"}, {"list", "x"},
+		{"create", "x", "--scope", "admin"}, {"revoke"}, {"list", "x"},
 	} {
-		if run(args...) == nil {
-			t.Errorf("%v accepted", args)
+		if err := run(args...); !isUsage(err) {
+			t.Errorf("%v: %v, want a usage error", args, err)
 		}
+	}
+	if err := run("revoke", "before"); err == nil || isUsage(err) {
+		t.Errorf("revoking a revoked token: %v", err)
 	}
 	t.Setenv("USED_SYSTEM_DIR", filepath.Join(t.TempDir(), "missing"))
 	if err := run("create", "x", "--scope", "read"); err == nil || !strings.Contains(err.Error(), "install --system") {

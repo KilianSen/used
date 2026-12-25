@@ -22,7 +22,7 @@ const tokenUsage = "usage: used token create NAME --scope read,workloads,restore
 // on the file directly (admins only), so the daemon needn't be running.
 func cmdToken(_ config.Config, args []string) error {
 	if len(args) == 0 {
-		return errors.New(tokenUsage)
+		return badUsage(tokenUsage, "")
 	}
 	var err error
 	switch args[0] {
@@ -33,7 +33,7 @@ func cmdToken(_ config.Config, args []string) error {
 	case "revoke":
 		err = tokenRevoke(args[1:])
 	default:
-		return errors.New(tokenUsage)
+		return badUsage(tokenUsage, fmt.Sprintf("unknown verb %q", args[0]))
 	}
 	if errors.Is(err, fs.ErrPermission) {
 		return fmt.Errorf("managing API tokens needs admin/root: use sudo or an elevated terminal (%w)", err)
@@ -50,7 +50,7 @@ func tokenCreate(args []string) error {
 	}
 	scopes, err := apitoken.ParseScopes(*scope)
 	if err != nil {
-		return fmt.Errorf("--scope: %w", err)
+		return badUsage(tokenUsage, "--scope: "+err.Error())
 	}
 	if err := checkSystemDir(); err != nil {
 		return err
@@ -76,7 +76,7 @@ func tokenList(args []string) error {
 	fl := flags("token list")
 	_ = fl.Parse(args)
 	if fl.NArg() > 0 {
-		return errors.New(tokenUsage)
+		return badUsage(tokenUsage, "")
 	}
 	tokens, err := apitoken.List(apitoken.Path())
 	if err != nil {
@@ -135,7 +135,7 @@ func oneName(fl *flag.FlagSet, args []string) (string, error) {
 		args = fl.Args()[1:]
 	}
 	if len(names) != 1 {
-		return "", errors.New(tokenUsage)
+		return "", badUsage(tokenUsage, "")
 	}
 	return names[0], nil
 }
