@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 
@@ -238,6 +239,191 @@ func TestClockJumpsAhead(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dir, "2026-03-02.jsonl")); err != nil {
 		t.Error("didn't go back to the right day:", err)
+	}
+}
+
+// Real days, then a clock far ahead across its midnight: the real days stay
+// until the wrong clock has recorded a week.
+func TestClockJumpsAheadAcrossMidnight(t *testing.T) {
+	dir := t.TempDir()
+	r, _ := Open(dir, 30*24*time.Hour, create, nil)
+	for d := range 5 {
+		_ = r.Add([]Line{line(start.AddDate(0, 0, d), 0, presence.Active)})
+	}
+	ahead := time.Date(2027, 6, 1, 23, 59, 0, 0, time.UTC)
+	_ = r.Add([]Line{line(ahead, 0, presence.Active)})
+	_ = r.Add([]Line{line(ahead.Add(2*time.Minute), 0, presence.Active)})
+	r.Sync()
+	if got := readAll(t, dir); len(got) != 7 {
+		t.Fatalf("got %d lines, want 7: %v", len(got), names(t, dir))
+	}
+	for d := 2; d <= 8; d++ { // a week of recordings after the gap
+		_ = r.Add([]Line{line(ahead.AddDate(0, 0, d), 0, presence.Active)})
+	}
+	r.Close()
+	for _, n := range names(t, dir) {
+		if n < "2027" {
+			t.Errorf("%s kept after a week", n)
+		}
+	}
+}
+
+// Tidy deletes old days without a recorder; a missing dir is nothing to do.
+func TestTidy(t *testing.T) {
+	if err := Tidy(filepath.Join(t.TempDir(), "none"), 30*24*time.Hour, start); err != nil {
+		t.Error(err)
+	}
+	dir := t.TempDir()
+	for _, n := range []string{"2026-01-01.jsonl.gz", "2026-02-20.jsonl", "2026-03-01.jsonl", "notes.txt"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Recording was turned off on March 1st.
+	if err := Tidy(dir, 30*24*time.Hour, start.AddDate(0, 0, 25)); err != nil {
+		t.Fatal(err)
+	}
+	if n := names(t, dir); len(n) != 2 || n[0] != "2026-03-01.jsonl" || n[1] != "notes.txt" {
+		t.Errorf("files %v", n)
+	}
+	if err := Tidy(dir, 30*24*time.Hour, start.AddDate(0, 0, 31)); err != nil {
+		t.Fatal(err)
+	}
+	if n := names(t, dir); len(n) != 1 {
+		t.Errorf("files %v", n)
+	}
+}
+
+// Recorded days, a gap longer than keep, then a few days under a wrong
+// clock: Tidy keeps the days before the gap.
+func TestTidyGap(t *testing.T) {
+	dir := t.TempDir()
+	for _, n := range []string{"2026-03-01.jsonl.gz", "2027-06-01.jsonl.gz", "2027-06-02.jsonl"} {
+		if err := os.WriteFile(filepath.Join(dir, n), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := Tidy(dir, 30*24*time.Hour, time.Date(2027, 6, 3, 0, 0, 0, 0, time.UTC)); err != nil {
+		t.Fatal(err)
+	}
+	if n := names(t, dir); len(n) != 3 {
+		t.Errorf("files %v", n)
+	}
+}
+
+// A reading from someone's own agent: only what probes produce is recorded.
+func TestOnlyWhatProbesSend(t *testing.T) {
+	dir := t.TempDir()
+	r, _ := Open(dir, 30*24*time.Hour, create, nil)
+	l := line(start, 0, presence.Active)
+	l.Reading.Evidence = []sense.Evidence{{Kind: "x", Detail: strings.Repeat("y", 1000)},
+		{Kind: sense.KindCamera, PID: 3, Detail: strings.Repeat("z", 1000)}}
+	l.Reading.Display = strings.Repeat("d", 1000)
+	_ = r.Add([]Line{l})
+	r.Close()
+	got := readAll(t, dir)
+	if len(got) != 1 || len(got[0].Reading.Evidence) != 1 || got[0].Reading.Evidence[0] != (sense.Evidence{Kind: sense.KindCamera}) ||
+		got[0].Reading.Display != "" {
+		t.Errorf("got %+v", got)
+	}
+}
+
+// A day file stops growing at the budget; that is reported once.
+func TestBudget(t *testing.T) {
+	dir := t.TempDir()
+	var warned []error
+	r, _ := Open(dir, 30*24*time.Hour, create, func(err error) { warned = append(warned, err) })
+	r.budget = 2000
+	for s := range 100 {
+		l := line(start.Add(-time.Hour+time.Duration(s)*time.Second), 0, presence.Active)
+		l.Reading.Locked = s%2 == 0 // a change every time
+		_ = r.Add([]Line{l})
+	}
+	r.Close()
+	st, err := os.Stat(filepath.Join(dir, "2026-03-01.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Size() > 2000 || st.Size() < 1000 {
+		t.Errorf("%d bytes", st.Size())
+	}
+	if len(warned) != 1 {
+		t.Errorf("warned %v", warned)
+	}
+	// Counted from what is there already.
+	r, _ = Open(dir, 30*24*time.Hour, create, nil)
+	r.budget = 2000
+	_ = r.Add([]Line{line(start, 0, presence.Active)})
+	r.Close()
+	if st2, _ := os.Stat(filepath.Join(dir, "2026-03-01.jsonl")); st2.Size() != st.Size() {
+		t.Errorf("grew to %d bytes", st2.Size())
+	}
+}
+
+// Compressed, the original couldn't be deleted and was written to after:
+// every line once, in order.
+func TestCompressedThenWritten(t *testing.T) {
+	dir := t.TempDir()
+	r, _ := Open(dir, 30*24*time.Hour, create, nil)
+	_ = r.Add([]Line{line(start, 0, presence.Active)})
+	_ = r.Add([]Line{line(start.Add(5*time.Minute), 0, presence.Active)}) // compresses the first day
+	r.Close()
+	b, err := readFile(filepath.Join(dir, "2026-03-01.jsonl.gz"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	y, _ := json.Marshal(line(start.Add(time.Minute), 0, presence.Unused))
+	if err := os.WriteFile(filepath.Join(dir, "2026-03-01.jsonl"), append(b, append(y, '\n')...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = Open(dir, 30*24*time.Hour, create, nil)
+	_ = r.Add([]Line{line(start.Add(10*time.Minute), 0, presence.Active)})
+	r.Close()
+	got := readAll(t, dir)
+	if len(got) != 4 || got[0].At != start || got[1].At != start.Add(time.Minute) { // and two on the next day
+		t.Errorf("got %d lines: %+v", len(got), got)
+	}
+	// Neither contains the other: both, in order.
+	z, _ := json.Marshal(line(start.Add(2*time.Minute), 0, presence.Unused))
+	if err := os.WriteFile(filepath.Join(dir, "2026-03-01.jsonl"), append(z, '\n'), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, _ = Open(dir, 30*24*time.Hour, create, nil)
+	_ = r.Add([]Line{line(start.Add(11*time.Minute), 0, presence.Active)})
+	r.Close()
+	if got := readAll(t, dir); len(got) != 6 || got[2].At != start.Add(2*time.Minute) {
+		t.Errorf("got %d lines: %+v", len(got), got)
+	}
+}
+
+// A torn last line from a crash doesn't swallow the next run's first line.
+func TestTornLine(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "2026-03-01.jsonl"), []byte(`{"at":"2026-03-01T23:5`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	r, _ := Open(dir, 30*24*time.Hour, create, nil)
+	_ = r.Add([]Line{line(start, 0, presence.Active)})
+	r.Close()
+	var got []Line
+	err := Read(dir, func(l Line) error { got = append(got, l); return nil })
+	if len(got) != 1 || err == nil {
+		t.Errorf("got %d lines and %v, want 1 and the torn one reported", len(got), err)
+	}
+}
+
+// Camera to microphone is a change.
+func TestDetailChange(t *testing.T) {
+	dir := t.TempDir()
+	r, _ := Open(dir, 30*24*time.Hour, create, nil)
+	for s, d := range []string{"camera", "camera", "microphone"} {
+		l := line(start.Add(time.Duration(s)*time.Second), 0, presence.Active)
+		l.Reading.Evidence = []sense.Evidence{{Kind: sense.KindCamera, Detail: d}}
+		_ = r.Add([]Line{l})
+	}
+	r.Close()
+	if got := readAll(t, dir); len(got) != 2 || got[1].Why != Change {
+		t.Errorf("got %d lines: %+v", len(got), got)
 	}
 }
 

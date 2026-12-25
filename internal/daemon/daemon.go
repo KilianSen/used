@@ -98,6 +98,7 @@ type Daemon struct {
 
 	stepMu    sync.Mutex // one tick at a time: the main loop and API handlers
 	ignoredAt time.Time  // ignored input last recorded
+	histMode  string     // the override as the history has it
 	rec       *record.Recorder
 	learnMu   sync.Mutex
 	learned   *learn.Model // trained from the recordings; advises only
@@ -142,6 +143,30 @@ func openRecorder(cfg config.Config, log *slog.Logger) (*record.Recorder, error)
 	return record.Open(dir, cfg.Record.Keep, create, func(err error) { log.Warn("recording", "err", err) })
 }
 
+// tidyLoop deletes recordings older than record.keep, at start and daily,
+// when nothing records (a recorder tidies up itself): turning recording off
+// must not keep them forever.
+func (d *Daemon) tidyLoop(ctx context.Context) {
+	for {
+		d.tidyRecordings(time.Now())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(24 * time.Hour):
+		}
+	}
+}
+
+func (d *Daemon) tidyRecordings(now time.Time) {
+	dir, err := RecordDir(d.cfg.System)
+	if err == nil {
+		err = record.Tidy(dir, d.cfg.Record.Keep, now)
+	}
+	if err != nil {
+		d.log.Warn("tidying up old recordings", "err", err)
+	}
+}
+
 // recordTick writes what the sources saw, if recording.
 func (d *Daemon) recordTick(snap Snapshot) {
 	if d.rec == nil {
@@ -159,34 +184,47 @@ func (d *Daemon) recordTick(snap Snapshot) {
 }
 
 // trainLoop retrains the shadow model from the recordings now and then
-// daily, until ctx ends.
+// daily, until ctx ends. Until there is a model, hourly: recording has
+// just been turned on.
 func (d *Daemon) trainLoop(ctx context.Context) {
 	dir, err := RecordDir(d.cfg.System)
 	if err != nil {
 		return
 	}
 	for {
-		var lines []record.Line
-		err := record.Read(dir, func(l record.Line) error { lines = append(lines, l); return nil })
-		if err != nil {
-			d.log.Warn("some recordings can't be read; learning from the rest", "err", err)
-		}
-		if len(lines) > 0 {
-			now := time.Now()
-			m := learn.Fit(learn.Samples(lines, time.Local, d.cfg.Presence.IdleAfter, learn.Horizon), now)
-			d.learnMu.Lock()
-			d.learned = m
-			d.learnMu.Unlock()
-			if m != nil {
-				d.log.Info("learned from the recordings", "breaks", int(m.Breaks))
-			}
-		}
+		m := d.train(dir)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(24 * time.Hour):
+		case <-time.After(trainEvery(m)):
 		}
 	}
+}
+
+func trainEvery(m *learn.Model) time.Duration {
+	if m == nil {
+		return time.Hour
+	}
+	return 24 * time.Hour
+}
+
+// train learns from the recordings in dir, line by line: they need not fit
+// in memory. The history tells when the machine was asleep or off.
+func (d *Daemon) train(dir string) *learn.Model {
+	b := learn.NewBuilder(time.Local, d.cfg.Presence.IdleAfter, learn.Horizon, learn.Down(d.hist.Transitions()))
+	err := record.Read(dir, func(l record.Line) error { b.Add(l); return nil })
+	if err != nil {
+		d.log.Warn("some recordings can't be read; learning from the rest", "err", err)
+	}
+	samples, _ := b.Finish()
+	m := learn.Fit(samples, time.Now())
+	d.learnMu.Lock()
+	d.learned = m
+	d.learnMu.Unlock()
+	if m != nil {
+		d.log.Info("learned from the recordings", "breaks", m.Breaks)
+	}
+	return m
 }
 
 // Guess is the shadow model's estimate for a source on a break.
@@ -213,7 +251,7 @@ func (d *Daemon) learnedNow(snap Snapshot) *Learned {
 	if m == nil {
 		return nil
 	}
-	out := &Learned{Breaks: m.Breaks, Trained: m.Trained, Enough: m.Breaks >= learn.MinBreaks}
+	out := &Learned{Breaks: float64(m.Breaks), Trained: m.Trained, Enough: m.Breaks >= learn.MinBreaks}
 	for _, s := range snap.Sources {
 		r := s.Reading
 		if r.Source == sense.SourceNone || r.Idle < d.cfg.Presence.IdleAfter || s.Status.State == presence.Active {
@@ -399,6 +437,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.sample()
 	d.step()
 	d.publish("daemon.started", nil)
+	if d.rec == nil {
+		go d.tidyLoop(ctx)
+	}
 
 	tick := time.NewTicker(time.Second)
 	beat := time.NewTicker(d.cfg.Report.Heartbeat)
@@ -479,16 +520,40 @@ func (d *Daemon) step() {
 		d.log.Info("daemon was frozen", "from", snap.SuspendedAt.Format(time.RFC3339), "state", snap.SuspendedFrom)
 		d.hist.Record(history.Transition{At: snap.SuspendedAt, From: snap.SuspendedFrom, To: presence.Unused, Reasons: []string{"suspended"}})
 	}
-	if snap.Changed {
-		s := snap.Status
+	s := snap.Status
+	switch mode := s.Override.Mode; {
+	case snap.Changed:
 		d.hist.Record(history.Transition{At: s.Since, From: s.Previous, To: s.State, Reasons: s.Reasons})
 		d.log.Info("state changed", "from", s.Previous, "to", s.State, "reasons", strings.Join(s.Reasons, ","))
 		d.publish("state.changed", nil)
+	case mode != d.histMode && d.histMode != "" && s.State != "", snap.Asleep && mode != "none" && mode != "":
+		// The history only has changes of state: note an override that
+		// didn't change it (a hold while someone was there), its end, and
+		// one that goes on after a sleep, which the history ends with plain
+		// unused. Otherwise the forecast takes a hold for use.
+		at := snap.ResumedAt
+		if !snap.Asleep {
+			at = tickAt(snap)
+		}
+		reasons := s.Reasons
+		if mode != "none" {
+			reasons = []string{"override:" + mode}
+		}
+		d.hist.Record(history.Transition{At: at, From: s.State, To: s.State, Reasons: reasons})
 	}
+	d.histMode = s.Override.Mode
 	if in := snap.Status.IgnoredInput; snap.Status.State == presence.Unused && in.Sub(d.ignoredAt) > ignoredEvery {
 		d.hist.Ignored(in)
 		d.ignoredAt = in
 	}
+}
+
+// tickAt is when the tick read the machine.
+func tickAt(snap Snapshot) time.Time {
+	if len(snap.Sources) > 0 {
+		return snap.Sources[0].Reading.At
+	}
+	return time.Now()
 }
 
 func (d *Daemon) sample() {
