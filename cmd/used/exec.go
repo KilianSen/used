@@ -28,7 +28,7 @@ func cmdExec(cfg config.Config, args []string) error {
 	_ = fs.Parse(args)
 	argv := fs.Args()
 	if len(argv) == 0 {
-		return errors.New("usage: used exec --tag T [--ttl D] -- cmd [args…]")
+		return badUsage("usage: used exec --tag T [--ttl D] [--meta k=v] [--strict] -- cmd [args…]", "")
 	}
 
 	req := daemon.LeaseRequest{Tag: *tag, Meta: meta}
