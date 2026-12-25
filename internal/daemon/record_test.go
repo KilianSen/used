@@ -2,6 +2,8 @@ package daemon
 
 import (
 	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -47,5 +49,45 @@ func TestRecordTick(t *testing.T) {
 	}
 	if got[0].Session != "" || got[0].State != presence.Unused {
 		t.Errorf("probe line %+v", got[0])
+	}
+}
+
+// Someone's own agent can't put free text or made-up kinds into presence,
+// memory or the recordings.
+func TestAgentReadingSanitized(t *testing.T) {
+	e, now := newTestEngine(t)
+	gen, _ := e.AgentConnect(osession.Info{ID: "1", User: "u"})
+	*now = now.Add(time.Second)
+	e.AgentReading("1", gen, sense.Reading{Source: "lies", Display: strings.Repeat("x", 1000),
+		Evidence: []sense.Evidence{{Kind: "x"}, {Kind: sense.KindCamera, Detail: strings.Repeat("y", 1000)}}})
+	r := e.agents["1"].last
+	if r.Source != sense.SourceNone || r.Display != "" || len(r.Evidence) != 1 || r.Evidence[0] != (sense.Evidence{Kind: sense.KindCamera}) {
+		t.Errorf("stored %+v", r)
+	}
+}
+
+// With recording off, old recordings are still deleted after keep.
+func TestTidyRecordings(t *testing.T) {
+	t.Setenv("USED_SYSTEM_DIR", t.TempDir())
+	d := systemDaemon(t, false)
+	d.tidyRecordings(time.Now()) // no dir: nothing to do
+	dir, _ := RecordDir(true)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Recording was turned off a little less than keep ago.
+	old := time.Now().Add(-d.cfg.Record.Keep - 48*time.Hour).UTC().Format(time.DateOnly)
+	recent := time.Now().Add(-d.cfg.Record.Keep + 48*time.Hour).UTC().Format(time.DateOnly)
+	for _, n := range []string{old + ".jsonl.gz", recent + ".jsonl"} {
+		if err := os.WriteFile(filepath.Join(dir, n), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	d.tidyRecordings(time.Now())
+	if _, err := os.Stat(filepath.Join(dir, old+".jsonl.gz")); err == nil {
+		t.Error("an old recording was kept")
+	}
+	if _, err := os.Stat(filepath.Join(dir, recent+".jsonl")); err != nil {
+		t.Error(err)
 	}
 }

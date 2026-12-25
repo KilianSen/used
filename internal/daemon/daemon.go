@@ -143,6 +143,30 @@ func openRecorder(cfg config.Config, log *slog.Logger) (*record.Recorder, error)
 	return record.Open(dir, cfg.Record.Keep, create, func(err error) { log.Warn("recording", "err", err) })
 }
 
+// tidyLoop deletes recordings older than record.keep, at start and daily,
+// when nothing records (a recorder tidies up itself): turning recording off
+// must not keep them forever.
+func (d *Daemon) tidyLoop(ctx context.Context) {
+	for {
+		d.tidyRecordings(time.Now())
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(24 * time.Hour):
+		}
+	}
+}
+
+func (d *Daemon) tidyRecordings(now time.Time) {
+	dir, err := RecordDir(d.cfg.System)
+	if err == nil {
+		err = record.Tidy(dir, d.cfg.Record.Keep, now)
+	}
+	if err != nil {
+		d.log.Warn("tidying up old recordings", "err", err)
+	}
+}
+
 // recordTick writes what the sources saw, if recording.
 func (d *Daemon) recordTick(snap Snapshot) {
 	if d.rec == nil {
@@ -413,6 +437,9 @@ func (d *Daemon) Run(ctx context.Context) error {
 	d.sample()
 	d.step()
 	d.publish("daemon.started", nil)
+	if d.rec == nil {
+		go d.tidyLoop(ctx)
+	}
 
 	tick := time.NewTicker(time.Second)
 	beat := time.NewTicker(d.cfg.Report.Heartbeat)
