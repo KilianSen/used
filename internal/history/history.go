@@ -327,8 +327,12 @@ func (l *Log) Query(since, now time.Time) Report {
 	if r.Complete {
 		r.StateAtSince = cur
 		end := now
-		if i < len(items) && items[i].At.Before(now) {
-			end = items[i].At
+		j := i
+		for j < len(items) && items[j].To == cur { // notes (ignored input, an override) don't end it
+			j++
+		}
+		if j < len(items) && items[j].At.Before(now) {
+			end = items[j].At
 		}
 		r.StateUntil = &end
 	}

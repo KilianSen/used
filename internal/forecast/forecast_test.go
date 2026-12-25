@@ -343,3 +343,119 @@ func TestReplayFile(t *testing.T) {
 	}
 	t.Logf("back within 10m: %+v", ReplayBreaks(ts, end, time.Local, idleAfter, 10*time.Minute))
 }
+
+// Friday evening is followed by a weekend: only past Fridays know what that
+// brings, not the other weekdays, whose next morning is a working one.
+func TestFridayEvening(t *testing.T) {
+	const days = 61
+	ts := office(1, days, eight).ts
+	fri := day(60, 18)
+	m := Train(ts, fri, time.UTC, idleAfter)
+	next, ok := m.NextUse(fri)
+	if !ok || next.Before(day(60, 20)) || !next.Before(day(61, 0)) && next.Before(day(61, 20)) {
+		t.Errorf("next use after Friday 18:00 by %s %t, want an evening session or later", next, ok)
+	}
+}
+
+// strict works Monday to Friday from 8 to 17, nothing else.
+func strict(days int) *person {
+	p := newPerson(0)
+	for d := range days {
+		if d%7 < 5 {
+			p.to(day(d, 8), presence.Active, "input")
+			p.to(day(d, 17), presence.Unused, "locked")
+		}
+	}
+	return p
+}
+
+// Leaving at a time the machine is normally in use: no past day like this one
+// tells when they come back, and the weekends mustn't answer for them.
+func TestUnusualDeparture(t *testing.T) {
+	p := strict(7*8 + 4)
+	fri := day(7*8+4, 13)
+	p.to(day(7*8+4, 8), presence.Active, "input")
+	p.to(fri, presence.Unused, "locked")
+	m := Train(p.ts, fri.Add(time.Minute), time.UTC, idleAfter)
+	at := fri.Add(time.Minute)
+	if s := m.Support(at, 4*time.Hour); s >= 1 {
+		t.Errorf("support %.2f from days it was in use", s)
+	}
+	if next, ok := m.NextUse(at); ok && next.Before(day(7*9, 8)) {
+		t.Errorf("next use by %s, before Monday morning", next)
+	}
+	if s := m.Support(day(7*8+4, 18), 4*time.Hour); s < 4 { // after work: every past Friday, and more
+		t.Errorf("support after work %.2f", s)
+	}
+}
+
+// A hold set while someone was there, and a release that outlasted a sleep,
+// are set by hand: they teach nothing.
+func TestOverrideNotes(t *testing.T) {
+	p := newPerson(0)
+	p.to(day(0, 1), presence.Active, "input")
+	p.to(day(0, 2), presence.Present, "recent_input")
+	p.to(day(0, 2), presence.Present, "override:hold") // a note: no change of state
+	p.to(day(0, 16), presence.Present, "recent_input") // cleared
+	p.to(day(0, 17), presence.Unused, "idle")
+	p.to(day(0, 18), presence.Unused, "override:release")
+	p.to(day(0, 19), history.Asleep, "suspended")
+	p.to(day(0, 20), presence.Unused, "resumed")
+	p.to(day(0, 20), presence.Unused, "override:release")
+	p.to(day(0, 21), presence.Unused, "ignored_input")
+	p.to(day(0, 22), presence.Unused, "idle") // cleared
+	want := []segment{
+		{day(0, 0), day(0, 1), unused},
+		{day(0, 1), day(0, 2), used},
+		{day(0, 2), day(0, 16), skip},
+		{day(0, 16), day(0, 17), used},
+		{day(0, 17), day(0, 18), unused},
+		{day(0, 18), day(0, 19), skip},
+		{day(0, 19), day(0, 20), unused},
+		{day(0, 20), day(0, 22), skip},
+		{day(0, 22), day(0, 23), unused},
+	}
+	if got := segments(p.ts, day(0, 23)); !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
+	}
+	if got := pauses(p.ts, day(0, 23), idleAfter); len(got) != 1 || got[0].ended {
+		t.Errorf("breaks %v: the hold ended the one break, without them coming back", got)
+	}
+}
+
+// A first entry from a wrong clock (before NTP, or 1970) mustn't pass for
+// months of watching, or answer for them.
+func TestStaleStart(t *testing.T) {
+	const days = 56
+	ts, now := office(1, days, eight).ts, day(days, 0)
+	base := Train(ts, now, time.UTC, idleAfter)
+	for _, first := range []time.Time{monday.AddDate(-1, 0, 0), time.Unix(0, 0)} {
+		stale := slices.Clone(ts)
+		stale[0].At = first
+		m := Train(stale, now, time.UTC, idleAfter)
+		if m.Days() > base.Days()+14 {
+			t.Errorf("from %s: %.0f days watched, %.0f really", first, m.Days(), base.Days())
+		}
+		for _, h := range []float64{1, 7, 12, 19} {
+			// The first morning is lost: it lay in the long stretch.
+			if got, want := m.UsedWithin(day(days, h), 2*time.Hour), base.UsedWithin(day(days, h), 2*time.Hour); math.Abs(got-want) > 0.02 {
+				t.Errorf("from %s: used within 2h at %v:00 %.2f, %.2f without it", first, h, got, want)
+			}
+		}
+		start := time.Now()
+		m.NextUse(day(days, 1))
+		if took := time.Since(start); took > 100*time.Millisecond {
+			t.Errorf("from %s: next use took %s", first, took)
+		}
+	}
+}
+
+// A week ago says nothing about windows longer than a week: they reach into
+// what it's asked about.
+func TestReplayLongWindow(t *testing.T) {
+	const days = 56
+	s := ReplayUse(office(1, days, eight).ts, day(days, 0), time.UTC, idleAfter, 8*24*time.Hour)
+	if s.N == 0 || s.LastWeek != s.Rate {
+		t.Errorf("last week's guess for 8 days isn't the average: %+v", s)
+	}
+}

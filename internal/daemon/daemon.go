@@ -98,6 +98,7 @@ type Daemon struct {
 
 	stepMu    sync.Mutex // one tick at a time: the main loop and API handlers
 	ignoredAt time.Time  // ignored input last recorded
+	histMode  string     // the override as the history has it
 	rec       *record.Recorder
 	learnMu   sync.Mutex
 	learned   *learn.Model // trained from the recordings; advises only
@@ -479,16 +480,40 @@ func (d *Daemon) step() {
 		d.log.Info("daemon was frozen", "from", snap.SuspendedAt.Format(time.RFC3339), "state", snap.SuspendedFrom)
 		d.hist.Record(history.Transition{At: snap.SuspendedAt, From: snap.SuspendedFrom, To: presence.Unused, Reasons: []string{"suspended"}})
 	}
-	if snap.Changed {
-		s := snap.Status
+	s := snap.Status
+	switch mode := s.Override.Mode; {
+	case snap.Changed:
 		d.hist.Record(history.Transition{At: s.Since, From: s.Previous, To: s.State, Reasons: s.Reasons})
 		d.log.Info("state changed", "from", s.Previous, "to", s.State, "reasons", strings.Join(s.Reasons, ","))
 		d.publish("state.changed", nil)
+	case mode != d.histMode && d.histMode != "" && s.State != "", snap.Asleep && mode != "none" && mode != "":
+		// The history only has changes of state: note an override that
+		// didn't change it (a hold while someone was there), its end, and
+		// one that goes on after a sleep, which the history ends with plain
+		// unused. Otherwise the forecast takes a hold for use.
+		at := snap.ResumedAt
+		if !snap.Asleep {
+			at = tickAt(snap)
+		}
+		reasons := s.Reasons
+		if mode != "none" {
+			reasons = []string{"override:" + mode}
+		}
+		d.hist.Record(history.Transition{At: at, From: s.State, To: s.State, Reasons: reasons})
 	}
+	d.histMode = s.Override.Mode
 	if in := snap.Status.IgnoredInput; snap.Status.State == presence.Unused && in.Sub(d.ignoredAt) > ignoredEvery {
 		d.hist.Ignored(in)
 		d.ignoredAt = in
 	}
+}
+
+// tickAt is when the tick read the machine.
+func tickAt(snap Snapshot) time.Time {
+	if len(snap.Sources) > 0 {
+		return snap.Sources[0].Reading.At
+	}
+	return time.Now()
 }
 
 func (d *Daemon) sample() {
