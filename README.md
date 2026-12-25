@@ -145,7 +145,9 @@ session through its agent.
 To try new ways of telling whether someone is there, `[record] enabled =
 true` keeps a detailed, admin-only recording (30 days). A small model learns
 from it which signals mean someone is still there; it only advises (`used
-explain`), and `used learn eval` shows whether it would have guessed better.
+explain`, to admins on a system install), and `sudo used learn eval` shows
+whether it would have guessed better. Recordings older than `keep` are
+deleted even after recording is turned off; uninstalling keeps them.
 
 See [DESIGN.md](DESIGN.md) for the model, architecture, payload, API,
 config reference and what is not built yet.
