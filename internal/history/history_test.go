@@ -316,3 +316,14 @@ func TestCrashWhileMachineRanOn(t *testing.T) {
 		t.Fatalf("read as off: %+v", r)
 	}
 }
+
+// Notes are no change of state: the state goes on past them.
+func TestNotesDontEndState(t *testing.T) {
+	l := quietNight()
+	l.Ignored(at(10))
+	l.Record(Transition{At: at(20), From: presence.Unused, To: presence.Unused, Reasons: []string{"override:release"}})
+	l.Record(Transition{At: at(30), From: presence.Unused, To: presence.Active, Reasons: []string{"input"}})
+	if r := l.Query(at(5), at(60)); r.StateAtSince != presence.Unused || !r.StateUntil.Equal(at(30)) {
+		t.Errorf("unused until %s, want %s", r.StateUntil, at(30))
+	}
+}
