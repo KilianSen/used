@@ -6,7 +6,8 @@
 // about it changes, and when input comes back after a gap. Lines hold signals
 // and decisions, never process IDs, app names or anything typed. Files are
 // per day (UTC), readable by admins only (by the user for a per-user daemon);
-// past days are compressed and days older than Keep are deleted.
+// past days are compressed and days older than Keep are deleted. A day file
+// stops growing at 64 MiB, whatever agents send.
 package record
 
 import (
@@ -84,6 +85,9 @@ type Recorder struct {
 	// Used by the writer only.
 	f       *os.File
 	day     string
+	size    int64  // of the day file
+	budget  int64  // the most a day file may hold
+	full    string // the day the budget was reported
 	failing bool
 }
 
@@ -96,6 +100,11 @@ const (
 	backwards = time.Hour
 	// closeWait: how long Close waits for the disk.
 	closeWait = 5 * time.Second
+	// budget: a day of a few sessions is a few MB; more is someone's agent
+	// sending changes every second, and must not fill the disk.
+	budget = 64 << 20
+	// settle: a wrong clock is put right well within this.
+	settle = 7 * 24 * time.Hour
 )
 
 // Open starts recording into dir. create makes an empty file only its owner
@@ -109,7 +118,7 @@ func Open(dir string, keep time.Duration, create func(path string) error, warn f
 		warn = func(error) {}
 	}
 	r := &Recorder{dir: dir, keep: keep, create: create, warn: warn, last: map[string]Line{}, prev: map[string]Line{},
-		queue: make(chan job, queued), done: make(chan struct{})}
+		queue: make(chan job, queued), done: make(chan struct{}), budget: budget}
 	go r.writer()
 	return r, nil
 }
@@ -211,13 +220,24 @@ func (r *Recorder) write(lines []Line) error {
 		if err != nil {
 			return err
 		}
+		if r.size+int64(buf.Len()+len(b)+1) > r.budget {
+			if r.full != r.day {
+				r.full = r.day
+				r.warn(fmt.Errorf("recording: %s.jsonl reached %d MiB; no more lines that day", r.day, r.budget>>20))
+			}
+			break
+		}
 		buf.Write(append(b, '\n'))
+	}
+	if buf.Len() == 0 {
+		return nil
 	}
 	if _, err := r.f.Write(buf.Bytes()); err != nil {
 		r.f.Close()
 		r.f = nil // the next batch opens it afresh
 		return err
 	}
+	r.size += int64(buf.Len())
 	return nil
 }
 
@@ -240,35 +260,53 @@ func (r *Recorder) rotate(day string, now time.Time) error {
 			return err
 		}
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
+	f, err := os.OpenFile(path, os.O_RDWR|os.O_APPEND, 0)
 	if err != nil {
 		return err
 	}
-	r.f, r.day = f, day
+	size, err := endLine(f)
+	if err != nil {
+		f.Close()
+		return err
+	}
+	r.f, r.day, r.size = f, day, size
 	if err := r.tidy(day, now); err != nil {
 		r.warn(fmt.Errorf("recording: tidying up old files: %w", err))
 	}
 	return nil
 }
 
-// tidy compresses past days and deletes those older than keep. Older than
-// keep counts from the newest recording, too, if that's earlier: a clock
-// that jumps years ahead must not delete them all.
+// endLine ends a torn last line (a crash while writing), so the next line
+// starts on its own, and says how big the file is then.
+func endLine(f *os.File) (int64, error) {
+	st, err := f.Stat()
+	if err != nil {
+		return 0, err
+	}
+	size := st.Size()
+	if size == 0 {
+		return 0, nil
+	}
+	last := make([]byte, 1)
+	if _, err := f.ReadAt(last, size-1); err != nil {
+		return 0, err
+	}
+	if last[0] == '\n' {
+		return size, nil
+	}
+	if _, err := f.Write([]byte{'\n'}); err != nil {
+		return 0, err
+	}
+	return size + 1, nil
+}
+
+// tidy compresses past days and deletes those older than keep.
 func (r *Recorder) tidy(today string, now time.Time) error {
 	entries, err := os.ReadDir(r.dir)
 	if err != nil {
 		return err
 	}
-	newest := ""
-	for _, e := range entries {
-		if day, _, ok := dayOf(e.Name()); ok && day != today && day > newest {
-			newest = day
-		}
-	}
-	oldest := now.Add(-r.keep).UTC().Format(time.DateOnly)
-	if newest != "" {
-		oldest = min(oldest, dayStart(newest).Add(-r.keep).Format(time.DateOnly))
-	}
+	oldest := oldestKept(entries, r.keep, today, now)
 	var errs []error
 	for _, e := range entries {
 		day, ext, ok := dayOf(e.Name())
@@ -284,44 +322,91 @@ func (r *Recorder) tidy(today string, now time.Time) error {
 	return errors.Join(errs...)
 }
 
-func (r *Recorder) compress(path string) error {
-	b, err := os.ReadFile(path)
+// Tidy deletes the days in dir older than keep, by the same rules as a
+// recorder: for when nothing is recording. A missing dir is nothing to do.
+func Tidy(dir string, keep time.Duration, now time.Time) error {
+	entries, err := os.ReadDir(dir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return err
 	}
+	oldest := oldestKept(entries, keep, "", now)
+	var errs []error
+	for _, e := range entries {
+		if day, _, ok := dayOf(e.Name()); ok && day < oldest {
+			errs = append(errs, os.Remove(filepath.Join(dir, e.Name())))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// oldestKept is the first day not to delete: keep before now. A clock far
+// ahead must not delete the real recordings, so:
+//   - While recording (today != ""), keep counts from the newest earlier
+//     day, too, if that is older: a clock that jumps years ahead deletes
+//     nothing. (When nothing records, that would keep the last days forever.)
+//   - Days before a gap longer than keep in the recordings are deleted only
+//     once the recordings after it span settle: a wrong clock is put right
+//     by then. A real long absence keeps them that much longer.
+func oldestKept(entries []os.DirEntry, keep time.Duration, today string, now time.Time) string {
+	var days []string
+	for _, e := range entries {
+		if day, _, ok := dayOf(e.Name()); ok {
+			days = append(days, day)
+		}
+	}
+	slices.Sort(days)
+	days = slices.Compact(days)
+	before := func(day string) string { return dayStart(day).Add(-keep).Format(time.DateOnly) }
+	oldest := now.Add(-keep).UTC().Format(time.DateOnly)
+	if i := len(days) - 1; today != "" && i >= 0 {
+		if days[i] == today {
+			i--
+		}
+		if i >= 0 { // the newest day but today
+			oldest = min(oldest, before(days[i]))
+		}
+	}
+	for i := 1; i < len(days); i++ {
+		after := dayStart(days[i])
+		if after.Sub(dayStart(days[i-1])) > keep && dayStart(days[len(days)-1]).Sub(after) < settle {
+			oldest = min(oldest, before(days[i-1]))
+		}
+	}
+	return oldest
+}
+
+// compress writes path to path.gz and removes path. A .gz may be there
+// already: compressed before, but the original couldn't be deleted (open
+// elsewhere, on Windows), and maybe written to after.
+func (r *Recorder) compress(path string) error {
 	gz := path + ".gz"
+	both := false
 	if _, err := os.Stat(gz); err == nil {
-		old, err := readFile(gz)
+		plain, err := os.Stat(path)
 		if err != nil {
 			return err
 		}
-		if bytes.HasSuffix(old, b) {
-			// Compressed before, but the original couldn't be deleted
-			// (open elsewhere, on Windows): it's all in there.
-			return os.Remove(path)
+		old, err := unzippedSize(gz)
+		if err != nil {
+			return err
 		}
-		b = append(old, b...) // written to again after compressing: keep both, in order
-	}
-	var buf bytes.Buffer
-	w := gzip.NewWriter(&buf)
-	if _, err := w.Write(b); err != nil {
-		return err
-	}
-	if err := w.Close(); err != nil {
-		return err
+		switch {
+		case old >= plain.Size() && sameAt(gz, old-plain.Size(), path, plain.Size()):
+			return os.Remove(path) // it's all in there
+		case old <= plain.Size() && sameAt(gz, 0, path, old):
+			// Written to after: the original has it all.
+		default:
+			both = true // keep both, in order
+		}
 	}
 	tmp := gz + ".tmp"
 	if err := r.create(tmp); err != nil {
 		return err
 	}
-	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_TRUNC, 0)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(buf.Bytes())
-	if cerr := f.Close(); err == nil {
-		err = cerr
-	}
+	err := writeGz(tmp, gz, path, both)
 	if err == nil {
 		err = os.Rename(tmp, gz)
 	}
@@ -330,6 +415,84 @@ func (r *Recorder) compress(path string) error {
 		return err
 	}
 	return os.Remove(path)
+}
+
+// writeGz compresses path into tmp, after what gz holds if both.
+func writeGz(tmp, gz, path string, both bool) error {
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_TRUNC, 0)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	w := gzip.NewWriter(f)
+	if both {
+		if err := copyFile(w, gz); err != nil {
+			return err
+		}
+	}
+	if err := copyFile(w, path); err != nil {
+		return err
+	}
+	if err := w.Close(); err != nil {
+		return err
+	}
+	// On disk before the rename: a power cut mustn't leave an empty .gz
+	// in place of the original.
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	return f.Close()
+}
+
+func copyFile(w io.Writer, path string) error {
+	rc, err := open(path)
+	if err != nil {
+		return err
+	}
+	defer rc.Close()
+	_, err = io.Copy(w, rc)
+	return err
+}
+
+func unzippedSize(path string) (int64, error) {
+	rc, err := open(path)
+	if err != nil {
+		return 0, err
+	}
+	defer rc.Close()
+	return io.Copy(io.Discard, rc)
+}
+
+// sameAt: the n bytes of a (unzipped) from offset are b's first n.
+func sameAt(a string, offset int64, b string, n int64) bool {
+	ra, err := open(a)
+	if err != nil {
+		return false
+	}
+	defer ra.Close()
+	rb, err := open(b)
+	if err != nil {
+		return false
+	}
+	defer rb.Close()
+	if _, err := io.CopyN(io.Discard, ra, offset); err != nil {
+		return false
+	}
+	bufA, bufB := make([]byte, 32<<10), make([]byte, 32<<10)
+	for n > 0 {
+		k := min(n, int64(len(bufA)))
+		if _, err := io.ReadFull(ra, bufA[:k]); err != nil {
+			return false
+		}
+		if _, err := io.ReadFull(rb, bufB[:k]); err != nil {
+			return false
+		}
+		if !bytes.Equal(bufA[:k], bufB[:k]) {
+			return false
+		}
+		n -= k
+	}
+	return true
 }
 
 // job is lines to write, or a request to say when all before it are.
@@ -373,6 +536,7 @@ func dayOf(name string) (day, ext string, ok bool) {
 
 // clean drops what a recording doesn't need and shouldn't keep.
 func clean(l Line) Line {
+	l.Reading = l.Reading.Sanitize() // again: agents' readings are anyone's
 	ev := make([]sense.Evidence, 0, len(l.Reading.Evidence))
 	for _, e := range l.Reading.Evidence {
 		ev = append(ev, sense.Evidence{Kind: e.Kind, Detail: e.Detail})
@@ -392,10 +556,12 @@ func changed(a, b Line) bool {
 		!slices.Equal(kinds(ra.Evidence), kinds(rb.Evidence))
 }
 
+// kinds: the kinds of evidence, with their details (fixed strings, but for
+// assertions).
 func kinds(ev []sense.Evidence) []string {
 	var out []string
 	for _, e := range ev {
-		out = append(out, e.Kind)
+		out = append(out, e.Kind+" "+e.Detail)
 	}
 	slices.Sort(out)
 	return slices.Compact(out)
@@ -472,18 +638,37 @@ func eachLine(b []byte, fn func(Line) error) (bad int, err error) {
 }
 
 func readFile(path string) ([]byte, error) {
-	if !strings.HasSuffix(path, ".gz") {
-		return os.ReadFile(path)
+	rc, err := open(path)
+	if err != nil {
+		return nil, err
 	}
+	defer rc.Close()
+	return io.ReadAll(rc)
+}
+
+// open opens a day file, unzipping a .gz.
+func open(path string) (io.ReadCloser, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	defer f.Close()
+	if !strings.HasSuffix(path, ".gz") {
+		return f, nil
+	}
 	z, err := gzip.NewReader(f)
 	if err != nil {
+		f.Close()
 		return nil, err
 	}
-	defer z.Close()
-	return io.ReadAll(z)
+	return gzReader{z, f}, nil
+}
+
+type gzReader struct {
+	*gzip.Reader
+	f *os.File
+}
+
+func (g gzReader) Close() error {
+	g.Reader.Close()
+	return g.f.Close()
 }

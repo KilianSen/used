@@ -316,3 +316,46 @@ func TestCrashWhileMachineRanOn(t *testing.T) {
 		t.Fatalf("read as off: %+v", r)
 	}
 }
+
+// Notes are no change of state: the state goes on past them.
+func TestNotesDontEndState(t *testing.T) {
+	l := quietNight()
+	l.Ignored(at(10))
+	l.Record(Transition{At: at(20), From: presence.Unused, To: presence.Unused, Reasons: []string{"override:release"}})
+	l.Record(Transition{At: at(30), From: presence.Unused, To: presence.Active, Reasons: []string{"input"}})
+	if r := l.Query(at(5), at(60)); r.StateAtSince != presence.Unused || !r.StateUntil.Equal(at(30)) {
+		t.Errorf("unused until %s, want %s", r.StateUntil, at(30))
+	}
+}
+
+// A tool reads what the daemon keeps without opening the log for writing.
+func TestReadFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "history.jsonl")
+	l, err := open(path, 0, at(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	l.Record(Transition{At: at(0), To: presence.Unused})
+	l.Slept(at(10), at(70), presence.Unused)
+	l.Close()
+	if err := os.WriteFile(path, append(must(os.ReadFile(path)), "damaged\n"...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	ts, err := ReadFile(path)
+	if err != nil || len(ts) != 3 || ts[1].To != Asleep || !ts[2].At.Equal(at(70)) {
+		t.Fatalf("%+v %v", ts, err)
+	}
+	if got := l.Transitions(); len(got) != 3 || !got[1].At.Equal(at(10)) {
+		t.Fatalf("%+v", got)
+	}
+	if _, err := ReadFile(path + ".none"); !os.IsNotExist(err) {
+		t.Errorf("missing file: %v", err)
+	}
+}
+
+func must(b []byte, err error) []byte {
+	if err != nil {
+		panic(err)
+	}
+	return b
+}

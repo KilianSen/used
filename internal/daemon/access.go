@@ -13,7 +13,8 @@ import (
 )
 
 // Access control for the system daemon, whose endpoint every local user can
-// reach (DESIGN.md §6.6). Reading (status, events, history, explain) is open.
+// reach (DESIGN.md §6.6). Reading (status, events, history, explain) is open,
+// except explain's learned model, which is for the privileged.
 // Changing things needs one of:
 //
 //   - root / SYSTEM / an elevated administrator (from the OS, per connection);
@@ -45,8 +46,13 @@ func loadToken() (string, error) {
 	return tok, nil
 }
 
+// privileged: root/admin or the admin token, never over TCP.
 func (d *Daemon) privileged(r *http.Request) bool {
-	if peerFrom(r.Context()).Admin {
+	c := connFrom(r.Context())
+	if c.remote {
+		return false
+	}
+	if c.peer.Admin {
 		return true
 	}
 	got, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")

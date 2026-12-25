@@ -83,7 +83,11 @@ func UninstallSystem() (string, error) {
 			_ = os.Remove(binaryMarker())
 		}
 	}
-	return summary + "\n  kept " + config.SystemDir() + " (config, machine-id)", nil
+	summary += "\n  kept " + config.SystemDir() + " (config, machine-id)"
+	if _, err := os.Stat(filepath.Join(config.SystemDir(), "record")); err == nil {
+		summary += "\n  kept recordings in " + filepath.Join(config.SystemDir(), "record") + "; delete them by hand"
+	}
+	return summary, nil
 }
 
 // removeRetry: on Windows a just-stopped process can hold its exe open for a

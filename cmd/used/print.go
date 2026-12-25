@@ -212,6 +212,9 @@ func printExplain(ex daemon.Explain) {
 			fmt.Printf("  %s: %.0f%% likely back within %s  %s\n", who, 100*g.Back, learn.Horizon, dim(strings.Join(why, ", ")))
 		}
 	}
+	if ex.LearnedHidden {
+		fmt.Println("\n" + dim("learned estimates: admin/root only (they come from the recordings)"))
+	}
 	if len(ex.Rules) > 0 {
 		fmt.Println("\n" + bold("ignore rules"))
 		for _, r := range ex.Rules {

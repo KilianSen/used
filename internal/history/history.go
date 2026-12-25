@@ -254,6 +254,30 @@ func (l *Log) AmendSleep(from time.Time, to presence.State, reason string) {
 	}
 }
 
+// Transitions returns a copy of what the log holds, oldest first.
+func (l *Log) Transitions() []Transition {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return slices.Clone(l.items)
+}
+
+// ReadFile reads the transitions kept at path by Open, without opening the
+// log: for tools that only look. Lines that don't parse are skipped.
+func ReadFile(path string) ([]Transition, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var out []Transition
+	for line := range bytes.SplitSeq(b, []byte("\n")) {
+		var t Transition
+		if len(bytes.TrimSpace(line)) > 0 && json.Unmarshal(line, &t) == nil {
+			out = append(out, t)
+		}
+	}
+	return out, nil
+}
+
 // Close flushes and closes the file.
 func (l *Log) Close() {
 	l.mu.Lock()
@@ -327,8 +351,12 @@ func (l *Log) Query(since, now time.Time) Report {
 	if r.Complete {
 		r.StateAtSince = cur
 		end := now
-		if i < len(items) && items[i].At.Before(now) {
-			end = items[i].At
+		j := i
+		for j < len(items) && items[j].To == cur { // notes (ignored input, an override) don't end it
+			j++
+		}
+		if j < len(items) && items[j].At.Before(now) {
+			end = items[j].At
 		}
 		r.StateUntil = &end
 	}

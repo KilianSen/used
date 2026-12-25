@@ -1,6 +1,6 @@
 # used — design
 
-> Status: describes v0.4.0. Each section says what is built; parts that are
+> Status: describes v0.7. Each section says what is built; parts that are
 > designed but not built are marked **planned**. §13 lists both.
 
 `used` is a single cross-platform binary that answers one question continuously:
@@ -720,7 +720,7 @@ request against the peer identity from §3.4:
 
 | Endpoint                 | Allowed for |
 |--------------------------|-------------|
-| `GET` anything           | everyone |
+| `GET` anything           | everyone; `/v1/explain` includes the learned model (§6.10) only for root/admin or the token, otherwise `learned_hidden: true` when recording is on |
 | `POST /v1/override`      | root/admin, the token, or a process in a login session (on unix running as that session's user) |
 | `POST/PUT/DELETE /v1/workloads` | root/admin, the token; with `workloads.allow_user_leases = true` anyone, for their own process only |
 | `POST /v1/restore`       | root/admin, the token (system daemon only) |
@@ -745,7 +745,7 @@ token above isn't accepted.
 
 | Scope       | Allows |
 |-------------|--------|
-| `read`      | `GET` status, events, explain, history, restore |
+| `read`      | `GET` status, events, explain (without the learned model), history, restore |
 | `workloads` | register detached workloads; renew and end the token's own |
 | `restore`   | `POST` and `DELETE /v1/restore` |
 
@@ -801,7 +801,7 @@ used config                          show config path, socket, system paths, eff
 used version
 ```
 
-A failing command exits 1, a usage error 2; `used exec` passes the child's
+A failing command exits 1, a usage error 2 (usage on stderr); `used exec` passes the child's
 exit code through. **Planned**: `used config check` (validate a config, list rule
 warnings).
 
@@ -851,6 +851,11 @@ GET /v1/history?since=2h          (or an RFC 3339 time; empty = as far back as r
 - If the wall clock steps back, a transition is moved up to the previous
   one's time, so the log stays ordered. While entries lie in the future, no
   window is complete, and use among them counts.
+- `transitions` can hold entries with `from` = `to`, which change nothing:
+  `ignored_input`, and `override:hold` / `override:release` when an override
+  starts while the state stays the same (or the plain reasons when it ends),
+  including one at the wake when a release outlasts a sleep. `state_until`
+  passes over them.
 - `ignored_input: true` means someone gave input that the settings don't
   count as use: over a remote session or SSH, at a locked screen, during a
   `release`, or a bump. It doesn't change `used`.
@@ -930,14 +935,26 @@ workloads, SSH times to the second, …), and when input comes back after at
 least 30 s without any. A line holds the reading (idle time, input counts,
 evidence kinds and fixed details) and what the state machine made of it, the
 machine's state, the override and the number of workloads. No process IDs,
-app names or anything typed; assertion text only with `report.app_names`.
+app names or anything typed; assertion text only with `report.app_names`,
+and then at most 128 bytes. A session agent runs as its user, so its readings
+are checked when they arrive: only known evidence kinds with the fixed
+details the probes send, at most 16 entries; sources, display, lid and input
+counts outside their ranges are dropped or capped.
 One file per day (UTC) in `record/` under the system dir, or the user's
 config dir (the local app data on Windows, which doesn't roam):
 `YYYY-MM-DD.jsonl`, compressed to `.jsonl.gz` when the day is over, deleted
 after `record.keep` (30 days, at most 90), counted from the newest recording
-if that is older (a clock jumping ahead deletes nothing). Readable by admins
-only (the user only, for a per-user daemon). About 1 MB a day per source
-before compression.
+if that is older. If two recorded days are further apart than `keep` (a
+clock that jumped ahead, or a long absence), the days before the gap are
+deleted only once the recordings after it span a week: a wrong clock is put
+right by then, and after a real absence old days stay about a week longer
+than `keep`. With recording off the daemon still deletes days older than
+`keep`, at start and daily, counted from the clock; uninstalling keeps
+`record/`. Readable by admins only (the user only, for a per-user daemon).
+About 1 MB a day per source before compression; a day file stops at 64 MiB
+(the rest of that day is dropped, and logged once). Compressing streams, and
+the compressed file is on disk before the original is deleted; a crash in
+the middle of a line damages only that line.
 
 Writing happens on a goroutine of its own: a slow or stuck disk never holds
 up the tick. When it falls more than a few minutes behind, lines are dropped
@@ -954,27 +971,53 @@ nobody logged in, SSH typing in the last 10 minutes, and audio with the
 display off.
 
 - Labels come only from what happened: input that presence counted
-  (state `active`) after the moment. Moments without an answer are left out:
-  a gap in the recording (lines more than 90 s apart), a hold or release, or
-  the recording ending.
+  (state `active`, console or SSH) after the moment. A gap in the recording
+  (lines more than 90 s apart) while the history says the machine was
+  asleep, hibernated or off is watched time without input: if the 10 minutes
+  end in it, the answer is no, known when recording resumes. Other moments
+  without an answer are left out and counted as censored: a gap the history
+  doesn't explain, a hold or release, or the recording ending.
 - Each break counts once, however many minutes it has; data 21 days old
-  counts half. L2 penalty of about two breaks per weight, on standardised
-  features; fitted by Newton's method.
+  counts half. An L2 penalty of about two breaks per weight on the weights
+  themselves (so a signal seen for a minute can't get a large one), and a
+  prior of one break each way on the bias (so one-sided data gives the past
+  average, not certainty); fitted by Newton's method.
 - Evidence weights can't go below 0: a signal can only argue for someone
   being there, as in §2.2.
-- The daemon trains at start and daily. `used explain` shows the estimate
-  per source on a break, with the features that moved it most.
-- `used learn eval` replays the recordings: each day's moments are guessed by
-  models trained on what was settled when the day began, and compared with
-  a model that knows only how long the break has lasted, and with the past
+- The daemon trains at start, hourly until it has a model, then daily,
+  reading the recordings as a stream. `used explain` shows the estimate per
+  source on a break, with the features that moved it most; on the system
+  daemon to admins only (§6.6).
+- `used learn eval` replays the recordings: moments are guessed by models
+  trained, weekly, on what was settled by then, and compared with a model
+  that knows only the break's length and the time of day, and with the past
   average (Brier score and log loss, each break counting once). Scoring
-  starts at 30 breaks.
+  starts at 30 breaks. It reads `history.jsonl` for sleep and power-off; the
+  history reaches back about 4096 transitions.
 
 On simulated breaks where audio is right 80% of the time about who is still
-watching, the signals cut the error by 5–9%; a model told exactly who is
-watching gets 12–16%, which is what the randomness of breaks leaves. Audio
+watching, the signals cut the error by 4–7%; a model told exactly who is
+watching gets 11–13%, which is what the randomness of breaks leaves. Audio
 at random makes no difference. Real recordings decide whether this ever does
 more than advise.
+
+### 6.11 Forecast (not wired in yet)
+
+`internal/forecast` learns from the history when a machine is usually used.
+Nothing calls it yet; a CLI command and API are planned.
+
+- `UsedWithin(t, d)`: for a machine unused at `t`, how likely it is used
+  within `d`, from the same clock time on past days. The same weekday counts
+  1; a day whose run of weekdays and weekend over the window matches counts
+  0.7; others 0.1. Data 21 days old counts half; look-back stops at 168 days.
+- `NextUse(t)`: when that passes 50%; no answer if it would rest on less
+  than one similar day, or if it's more than a week off.
+- `BackWithin(t, idle, d)`: for someone on a break, how likely they're back
+  within `d`, from past breaks at a similar time of day.
+- Holds, releases and unwatched time teach nothing; an unused stretch over
+  14 days counts at most 14 days and answers nothing.
+- Replays check it against the past average and the same time last week
+  (the average for windows over 7 days).
 
 ---
 
@@ -1184,6 +1227,7 @@ internal/bus/             event fan-out to sinks and API streams
 internal/config/          TOML schema, presets, validation, user/system paths, machine ID
 internal/daemon/          engine (probe → workload filter → presence, per session),
                           daemon loop, HTTP API, access control, agent endpoint, Windows agent spawner
+internal/forecast/        when a machine is usually used, from the history (§6.11)
 internal/history/         transition log and "used since T?" query
 internal/learn/           logistic model over recorded signals, its replay (§6.10)
 internal/record/          the detailed recording (§6.10)
@@ -1285,10 +1329,15 @@ Done (v0.4.0):
   `install.ps1` with checksum verification; goreleaser config.
 - CLI: `status`, `watch`, `history`, `explain`, `exec`, `hold`, `release`,
   `auto`, `daemon`, `agent`, `tray`, `install`, `uninstall`, `update`,
-  `config`, `version`.
+  `config`, `version`; since then `restore`, `token`, `learn eval`.
+
+Since v0.4.0 also: restore and the API over TCP (§6.9, §6.6), recording and
+the learned model in shadow (§6.10), the forecast library (§6.11).
 
 Not yet (planned):
 
+- Forecast: a CLI command and API (§6.11); the learned model deciding
+  anything rather than advising.
 - Evidence: Windows power requests, foreground GPU, allow-listed apps; active
   window on Wayland; ext-idle-notify on wlroots/KDE; on macOS controllers,
   camera and remote-desktop detection.

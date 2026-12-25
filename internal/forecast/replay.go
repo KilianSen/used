@@ -72,7 +72,7 @@ func ReplayUse(ts []history.Transition, end time.Time, loc *time.Location, idleA
 		}
 		week, ok := usedWithin(segs, at.In(loc).AddDate(0, 0, -7), d)
 		guess := truth(week)
-		if !ok { // in use then, or not watched
+		if !ok || d > 7*24*time.Hour { // in use then, not watched, or it reaches into now
 			guess = avg
 		}
 		t.add(yes, m.UsedWithin(at, d), avg, guess)

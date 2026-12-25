@@ -16,7 +16,11 @@ type Explain struct {
 	Rules  []workload.Rule  `json:"rules"`
 	Config any              `json:"config"`
 	// Learned: the shadow model's estimates, with [record] on. Advice only.
+	// On the system daemon for admins and the token only: the model is
+	// made from recordings only they may read.
 	Learned *Learned `json:"learned,omitempty"`
+	// LearnedHidden: there may be a model, but this caller may not see it.
+	LearnedHidden bool `json:"learned_hidden,omitempty"`
 }
 
 // LeaseRequest registers a workload. PID 0 means "the caller": the daemon
@@ -46,8 +50,13 @@ func (d *Daemon) routes() http.Handler {
 		d.mu.RLock()
 		snap := d.last
 		d.mu.RUnlock()
-		reply(w, http.StatusOK, Explain{Snapshot: snap, Leases: d.reg.Leases(), Rules: d.cfg.Ignore, Config: d.cfg.Presence,
-			Learned: d.learnedNow(snap)})
+		ex := Explain{Snapshot: snap, Leases: d.reg.Leases(), Rules: d.cfg.Ignore, Config: d.cfg.Presence}
+		if !d.cfg.System || d.privileged(r) {
+			ex.Learned = d.learnedNow(snap)
+		} else {
+			ex.LearnedHidden = d.cfg.Record.Enabled
+		}
+		reply(w, http.StatusOK, ex)
 	})
 	mux.HandleFunc("GET /v1/events", d.stream)
 	mux.HandleFunc("POST /v1/agent", d.agentStream)

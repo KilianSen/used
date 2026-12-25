@@ -302,7 +302,9 @@ func (e *Engine) AgentReading(session string, gen uint64, r sense.Reading) bool 
 	if a == nil || a.gen != gen {
 		return false
 	}
-	a.last, a.at = r, e.clock()
+	// Any logged-in user can send readings of their own: keep only what a
+	// probe could have sent.
+	a.last, a.at = r.Sanitize(), e.clock()
 	return true
 }
 

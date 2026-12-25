@@ -8,7 +8,9 @@
 //
 //   - Use: on past days when the machine was unused around this time of day,
 //     how often was it used within the horizon? Recent days count more, and the
-//     same weekday more than other days.
+//     same weekday more than other days. Next comes a day whose horizon covers
+//     the same run of weekdays and weekend: Friday evening is followed by a
+//     weekend, so Thursdays say little about it.
 //   - Breaks: of past breaks that had lasted as long as this one, how many
 //     ended within the horizon? Those at a similar time of day count more.
 //
@@ -32,9 +34,15 @@ import (
 const (
 	// halfLife: data this old counts half, so a changed routine is picked up.
 	halfLife = 21 * 24 * time.Hour
-	// How much days count next to the same weekday (1): both Monday to Friday
-	// or both weekend, and the rest.
+	// How much days count next to the same weekday (1): those whose horizon
+	// covers the same run of weekdays and weekend days, and the rest.
 	sameClass, otherClass = 0.7, 0.1
+	// lookBack: older days count too little to be worth reading.
+	lookBack = 8 * halfLife
+	// longUnused: unused for longer, the machine was put away, or a clock was
+	// wrong (a first entry from before NTP, or 1970). It counts as no more
+	// watched time than this, and tells nothing about when it gets used.
+	longUnused = 14 * 24 * time.Hour
 	// nearby: people aren't punctual, so this much earlier and later count too.
 	nearby = 30 * time.Minute
 	// useLean and breakLean are how many past cases it takes to outweigh the
@@ -78,6 +86,7 @@ type pause struct {
 type Model struct {
 	loc     *time.Location
 	now     time.Time
+	from    time.Time // where the segments begin to tell about use
 	segs    []segment
 	pauses  []pause
 	watched time.Duration
@@ -89,8 +98,15 @@ type Model struct {
 func Train(ts []history.Transition, now time.Time, loc *time.Location, idleAfter time.Duration) *Model {
 	m := &Model{loc: loc, now: now, segs: segments(ts, now), pauses: pauses(ts, now, idleAfter)}
 	for _, s := range m.segs {
-		if s.kind != skip {
+		switch {
+		case s.kind == skip:
+		case s.kind == unused && s.to.Sub(s.from) > longUnused:
+			m.watched += longUnused
+		default:
 			m.watched += s.to.Sub(s.from)
+		}
+		if m.from.IsZero() && (s.kind == used || s.kind == unused && s.to.Sub(s.from) <= longUnused) {
+			m.from = s.from
 		}
 	}
 	return m
@@ -104,18 +120,32 @@ func (m *Model) Enough() bool { return m.Days() >= EnoughDays }
 
 // UsedWithin is the probability that a machine unused at t gets used within d.
 func (m *Model) UsedWithin(t time.Time, d time.Duration) float64 {
+	p, _ := m.estimate(t, d)
+	return p
+}
+
+// Support is how many past days like t's (the same weekday, or one whose
+// horizon covers the same run of weekdays and weekend) UsedWithin(t, d) rests
+// on: those when the machine was unused at that time of day, and watched for
+// d after. Below 1 the answer comes from other days and the overall average.
+func (m *Model) Support(t time.Time, d time.Duration) float64 {
+	_, support := m.estimate(t, d)
+	return support
+}
+
+func (m *Model) estimate(t time.Time, d time.Duration) (p, support float64) {
 	var yes, n, allYes, all float64
 	t = t.In(m.loc)
-	for back := 1; len(m.segs) > 0; back++ {
+	for back := 1; !m.from.IsZero(); back++ {
 		day := t.AddDate(0, 0, -back) // same time on the clock
-		if day.Before(m.segs[0].from) {
+		if day.Before(m.from) || t.Sub(day) > lookBack {
 			break
 		}
 		alike := otherClass
 		switch {
 		case day.Weekday() == t.Weekday():
 			alike = 1
-		case weekend(day) == weekend(t):
+		case sameRun(day, t, d):
 			alike = sameClass
 		}
 		for i, w := range [...]float64{0.25, 0.5, 0.25} {
@@ -127,6 +157,9 @@ func (m *Model) UsedWithin(t time.Time, d time.Duration) float64 {
 			if !ok {
 				continue
 			}
+			if alike >= sameClass {
+				support += w
+			}
 			w *= weight(t.Sub(day))
 			all += w
 			allYes += w * truth(used)
@@ -135,17 +168,35 @@ func (m *Model) UsedWithin(t time.Time, d time.Duration) float64 {
 		}
 	}
 	average := (allYes + 1) / (all + 2)
-	return (yes + useLean*average) / (n + useLean)
+	return (yes + useLean*average) / (n + useLean), support
+}
+
+// sameRun reports whether the days from a and from b on, as many as the
+// horizon d from b reaches into, are weekdays and weekend alike.
+func sameRun(a, b time.Time, d time.Duration) bool {
+	midnight := func(t time.Time) time.Time {
+		y, m, day := t.Date()
+		return time.Date(y, m, day, 0, 0, 0, 0, t.Location())
+	}
+	a, b, last := midnight(a), midnight(b), midnight(b.Add(d))
+	for k := 0; k < 7 && !b.AddDate(0, 0, k).After(last); k++ { // then it repeats
+		if weekend(a.AddDate(0, 0, k)) != weekend(b.AddDate(0, 0, k)) {
+			return false
+		}
+	}
+	return true
 }
 
 // NextUse is the time by which a machine unused at t has more likely than not
 // been used again: the end of that half hour (counted from t). ok is false if
-// that's more than a week off.
+// that's more than a week off, or if that answer rests on less than one past
+// day like t's (see Support): when the machine is normally in use at t, the
+// days it wasn't are no guide.
 func (m *Model) NextUse(t time.Time) (at time.Time, ok bool) {
 	const step = 30 * time.Minute
 	for d := step; d <= 7*24*time.Hour; d += step {
-		if m.UsedWithin(t, d) > 0.5 {
-			return t.Add(d), true
+		if p, support := m.estimate(t, d); p > 0.5 {
+			return t.Add(d), support >= 1
 		}
 	}
 	return time.Time{}, false
@@ -206,8 +257,12 @@ func classify(t history.Transition) kind {
 // jitter reports that the use before t ended with a mouse moving by itself.
 func jitter(t history.Transition) bool { return slices.Contains(t.Reasons, "motion_only") }
 
-// note reports an entry that isn't a change of state (ignored input).
-func note(t history.Transition) bool { return t.From == t.To }
+// note reports input that changed nothing (ignored input): the state goes on.
+// Other entries without a change of state note an override that left the
+// state as it was, or its end: from there on it was set by hand, or not.
+func note(t history.Transition) bool {
+	return t.From == t.To && slices.Contains(t.Reasons, "ignored_input")
+}
 
 // segments turns transitions into stretches up to now, merging equal kinds.
 func segments(ts []history.Transition, now time.Time) []segment {
@@ -287,10 +342,11 @@ func pauses(ts []history.Transition, now time.Time, idleAfter time.Duration) []p
 }
 
 // usedWithin looks up whether the machine, unused at t, got used within d. ok
-// is false if it was in use at t or the window wasn't fully watched.
+// is false if it was in use at t, the window wasn't fully watched, or t lies
+// in an unused stretch longer than longUnused.
 func usedWithin(segs []segment, t time.Time, d time.Duration) (yes, ok bool) {
 	i := sort.Search(len(segs), func(i int) bool { return segs[i].to.After(t) })
-	if i == len(segs) || segs[i].from.After(t) || segs[i].kind != unused {
+	if i == len(segs) || segs[i].from.After(t) || segs[i].kind != unused || segs[i].to.Sub(segs[i].from) > longUnused {
 		return false, false
 	}
 	if !segs[i].to.Before(t.Add(d)) {
