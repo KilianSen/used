@@ -39,7 +39,7 @@ var commands = map[string]command{
 	"daemon":    {"[--system]               run in the foreground: probe, API, webhooks", cmdDaemon},
 	"agent":     {"                         report this login session to the system daemon (started for you)", cmdAgent},
 	"restore":   {"--at T [--dry-run]       back to the state at T if nobody used it since; or status, cancel", cmdRestore},
-	"learn":     {"eval [--dir D]            would the signals have guessed breaks better? ([record] on)", cmdLearn},
+	"learn":     {"eval [--dir D] [--json]   would the signals have guessed breaks better? ([record] on)", cmdLearn},
 	"token":     {"create|list|revoke       API tokens for containers and other machines (admin)", cmdToken},
 	"exec":      {"--tag T [--ttl D] -- cmd run cmd as a workload `used` ignores", cmdExec},
 	"hold":      {"[--for D]                force `present` (I'm here, don't schedule)", override("hold")},

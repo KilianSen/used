@@ -12,8 +12,10 @@ package learn
 import (
 	"math"
 	"slices"
+	"sort"
 	"time"
 
+	"github.com/KilianSen/used/internal/history"
 	"github.com/KilianSen/used/internal/presence"
 	"github.com/KilianSen/used/internal/record"
 	"github.com/KilianSen/used/internal/sense"
@@ -25,13 +27,19 @@ const Horizon = 10 * time.Minute
 // halfLife: data this old counts half.
 const halfLife = 21 * 24 * time.Hour
 
-// Features, in the order of a sample's X. Bias is always 1.
-var Features = []string{
+// names are the features, in the order of a sample's X. Bias is always 1.
+var names = [...]string{
 	"bias", "log_idle_min", "hour_sin", "hour_cos", "weekend",
 	sense.KindFullscreen, sense.KindAssertion, sense.KindAudio, sense.KindCamera,
 	sense.KindForeground, sense.KindDevice, sense.KindBluetooth,
 	"locked", "remote", "display_off", "lid_closed", "no_session", "ssh_recent", "audio_display_off",
 }
+
+// Features names a model's weights, in order.
+var Features = names[:]
+
+// Vec is a sample's features, kept compact: there are weeks of them.
+type Vec [len(names)]float32
 
 var index = func() map[string]int {
 	m := map[string]int{}
@@ -51,15 +59,15 @@ var positive = func() []bool {
 	return p
 }()
 
-// IdleOnly are the features of the model that knows only how long the break
-// has lasted: what the signals must beat.
-var IdleOnly = []string{"bias", "log_idle_min"}
+// Baseline are the features of the model that knows only how long the break
+// has lasted and when it is: what the signals must beat.
+var Baseline = []string{"bias", "log_idle_min", "hour_sin", "hour_cos", "weekend"}
 
 // Sample is one recorded moment of a break.
 type Sample struct {
 	At      time.Time
 	Session string
-	X       []float64
+	X       Vec
 	Yes     bool      // input came back within the horizon
 	Settled time.Time // when that was known
 	W       float64   // 1 / the number of samples of its break: each break counts once
@@ -68,21 +76,21 @@ type Sample struct {
 
 // seen weighs the samples settled by now so that each break counts once,
 // by its samples settled by then: those after would tell how long it went
-// on. 0 for the rest.
-func seen(samples []Sample, now time.Time) []float64 {
+// on. 0 for the rest. breaks counts the breaks with any.
+func seen(samples []Sample, now time.Time) (w []float64, breaks int) {
 	n := map[int]int{}
 	for _, s := range samples {
 		if !s.Settled.After(now) {
 			n[s.Break]++
 		}
 	}
-	w := make([]float64, len(samples))
+	w = make([]float64, len(samples))
 	for i, s := range samples {
 		if !s.Settled.After(now) {
 			w[i] = 1 / float64(n[s.Break])
 		}
 	}
-	return w
+	return w, len(n)
 }
 
 // X turns a recorded line into features. Times of day are those of loc.
@@ -117,195 +125,343 @@ func X(l record.Line, loc *time.Location) []float64 {
 	return x
 }
 
-// Samples finds the moments of breaks in lines (in the order recorded) and
-// whether input came back within horizon of each. Moments without an answer
-// are left out: the recording stopped, or a hold or release hid it.
-func Samples(lines []record.Line, loc *time.Location, idleAfter, horizon time.Duration) []Sample {
-	bySession := map[string][]record.Line{}
-	var order []string
-	for _, l := range lines {
-		if _, ok := bySession[l.Session]; !ok {
-			order = append(order, l.Session)
-		}
-		bySession[l.Session] = append(bySession[l.Session], l)
+func vec(l record.Line, loc *time.Location) Vec {
+	var v Vec
+	for j, f := range X(l, loc) {
+		v[j] = float32(f)
 	}
-	var out []Sample
-	breaks := 0
-	for _, s := range order {
-		out = append(out, sessionSamples(bySession[s], loc, idleAfter, horizon, &breaks)...)
-	}
-	slices.SortStableFunc(out, func(a, b Sample) int { return a.At.Compare(b.At) })
-	return out
+	return v
 }
 
-func lastInput(l record.Line) time.Time { return l.At.Add(-l.Reading.Idle) }
+// Interval is a span of time.
+type Interval struct{ From, To time.Time }
+
+// Down lists when the history says the machine was asleep, hibernated or
+// off: nobody gave input then.
+func Down(ts []history.Transition) []Interval {
+	var out []Interval
+	var from time.Time
+	down := false
+	for _, t := range ts {
+		switch d := t.To == history.Asleep || t.To == history.Hibernated || t.To == history.Off; {
+		case d && !down:
+			from, down = t.At, true
+		case !d && down:
+			out = append(out, Interval{from, t.At})
+			down = false
+		}
+	}
+	return out // one still open has no end to vouch for
+}
+
+// Samples finds the moments of breaks in lines (in the order recorded) and
+// whether input came back within horizon of each, as Builder does.
+func Samples(lines []record.Line, loc *time.Location, idleAfter, horizon time.Duration, down []Interval) []Sample {
+	b := NewBuilder(loc, idleAfter, horizon, down)
+	for _, l := range lines {
+		b.Add(l)
+	}
+	s, _ := b.Finish()
+	return s
+}
+
+// Censored counts the moments left out for want of an answer.
+type Censored struct {
+	Breaks  int `json:"breaks"` // breaks that lost moments so
+	Samples int `json:"samples"`
+}
+
+// Builder finds samples in lines fed to it in the order recorded. It keeps
+// per source only the moments still waiting for their answer, so weeks of
+// lines are never in memory at once.
+//
+// Moments without an answer are left out: the recording stopped, or a hold
+// or release hid it. A gap in the recording while the machine was down
+// (asleep, off) is watched time without input: a moment whose horizon ends
+// in it is a no, known when the recording resumes.
+type Builder struct {
+	loc                *time.Location
+	idleAfter, horizon time.Duration
+	down               []Interval
+	sources            map[string]*source
+	out                []Sample
+	breaks             int
+	censored           int
+	cut                map[int]bool // breaks that lost moments
+}
+
+type source struct {
+	name    string
+	prev    record.Line
+	started bool
+	brk     int // the current break; -1 between breaks
+	pending []moment
+}
+
+// moment of a break, waiting for its answer.
+type moment struct {
+	at, since time.Time
+	x         Vec
+	brk       int
+}
+
+// NewBuilder starts finding samples; down is when the machine was asleep or
+// off (Down).
+func NewBuilder(loc *time.Location, idleAfter, horizon time.Duration, down []Interval) *Builder {
+	return &Builder{loc: loc, idleAfter: idleAfter, horizon: horizon, down: down,
+		sources: map[string]*source{}, cut: map[int]bool{}}
+}
+
+// lastInput is the latest input a line knows of: at the machine, or over
+// SSH, which presence counts as a return too while Idle grows on.
+func lastInput(l record.Line) time.Time {
+	t := l.At.Add(-l.Reading.Idle)
+	if ts := l.Reading.Terminal; ts != nil && ts.After(t) && !ts.After(l.At) {
+		t = *ts
+	}
+	return t
+}
 
 // back: input that presence took for a person came after since.
 func back(l record.Line, since time.Time) bool {
 	return l.State == presence.Active && lastInput(l).Sub(since) > time.Second
 }
 
-func sessionSamples(ls []record.Line, loc *time.Location, idleAfter, horizon time.Duration, breaks *int) []Sample {
-	var out []Sample
-	var brk []int // indices in out of the current break's samples
-	endBreak := func() {
-		for _, i := range brk {
-			out[i].W = 1 / float64(len(brk))
-			out[i].Break = *breaks
-		}
-		if len(brk) > 0 {
-			*breaks++
-		}
-		brk = nil
+// Add feeds the next line.
+func (b *Builder) Add(l record.Line) {
+	s := b.sources[l.Session]
+	if s == nil {
+		s = &source{name: l.Session, brk: -1}
+		b.sources[l.Session] = s
 	}
-	for i, l := range ls {
-		if i > 0 && (l.At.Sub(ls[i-1].At) > record.MaxGap || back(l, lastInput(ls[i-1]))) {
-			endBreak()
+	gap := s.started && l.At.Sub(s.prev.At) > record.MaxGap
+	slept := gap && b.slept(s.prev.At, l.At)
+	held := l.Override != "none" && l.Override != ""
+	keep := s.pending[:0]
+	for _, m := range s.pending {
+		switch {
+		case gap && !slept:
+			b.censor(m) // not watched meanwhile
+		case gap && l.At.Sub(m.at) > b.horizon:
+			b.settle(s, m, false, l.At) // the time ran out while it was down
+		case l.At.Sub(m.at) > b.horizon:
+			b.settle(s, m, false, m.at.Add(b.horizon))
+		case held:
+			b.censor(m)
+		case back(l, m.since):
+			b.settle(s, m, true, l.At)
+		default:
+			keep = append(keep, m)
 		}
-		r := l.Reading
-		if r.Source == sense.SourceNone || r.Idle < idleAfter || l.State == presence.Active || l.Override != "none" && l.Override != "" {
-			continue
-		}
-		yes, settled, ok := outcome(ls, i, horizon)
-		if !ok {
-			continue
-		}
-		brk = append(brk, len(out))
-		out = append(out, Sample{At: l.At, Session: l.Session, X: X(l, loc), Yes: yes, Settled: settled})
 	}
-	endBreak()
-	return out
+	s.pending = keep
+	if s.started && (gap || back(l, lastInput(s.prev))) {
+		s.brk = -1
+	}
+	s.prev, s.started = l, true
+	r := l.Reading
+	if r.Source == sense.SourceNone || r.Idle < b.idleAfter || l.State == presence.Active || held {
+		return
+	}
+	if s.brk < 0 {
+		s.brk = b.breaks
+		b.breaks++
+	}
+	s.pending = append(s.pending, moment{at: l.At, since: lastInput(l), x: vec(l, b.loc), brk: s.brk})
 }
 
-// outcome looks ahead from ls[i] for horizon.
-func outcome(ls []record.Line, i int, horizon time.Duration) (yes bool, settled time.Time, ok bool) {
-	start, since := ls[i].At, lastInput(ls[i])
-	for j := i + 1; j < len(ls); j++ {
-		l := ls[j]
-		if l.At.Sub(ls[j-1].At) > record.MaxGap {
-			return false, time.Time{}, false // not watched meanwhile
+// slept: the machine was down throughout the gap [from, to], give or take
+// a line at either end.
+func (b *Builder) slept(from, to time.Time) bool {
+	i := sort.Search(len(b.down), func(i int) bool { return !b.down[i].To.Before(to.Add(-record.MaxGap)) })
+	return i < len(b.down) && !b.down[i].From.After(from.Add(record.MaxGap))
+}
+
+func (b *Builder) settle(s *source, m moment, yes bool, at time.Time) {
+	b.out = append(b.out, Sample{At: m.at, Session: s.name, X: m.x, Yes: yes, Settled: at, Break: m.brk})
+}
+
+func (b *Builder) censor(m moment) {
+	b.censored++
+	b.cut[m.brk] = true
+}
+
+// Finish ends the recording: moments still waiting are left out. The
+// samples come in the order of their moments.
+func (b *Builder) Finish() ([]Sample, Censored) {
+	for _, s := range b.sources {
+		for _, m := range s.pending {
+			b.censor(m)
 		}
-		if l.At.Sub(start) > horizon {
-			return false, start.Add(horizon), true
-		}
-		if l.Override != "none" && l.Override != "" {
-			return false, time.Time{}, false
-		}
-		if back(l, since) {
-			return true, l.At, true
-		}
+		s.pending = nil
 	}
-	return false, time.Time{}, false // the recording ends before we know
+	n := map[int]int{}
+	for _, x := range b.out {
+		n[x.Break]++
+	}
+	for i := range b.out {
+		b.out[i].W = 1 / float64(n[b.out[i].Break])
+	}
+	slices.SortStableFunc(b.out, func(a, b Sample) int { return a.At.Compare(b.At) })
+	return b.out, Censored{Breaks: len(b.cut), Samples: b.censored}
 }
 
 // Model is a trained logistic regression.
 type Model struct {
 	Features []string  `json:"features"`
 	Weights  []float64 `json:"weights"`
-	Breaks   float64   `json:"breaks"` // how many breaks it learned from (weighted by age)
+	Breaks   int       `json:"breaks"` // how many breaks it learned from
+	Weight   float64   `json:"weight"` // the same, older ones counting less
 	Trained  time.Time `json:"trained"`
 }
 
 // Fit trains on the samples settled by now, using only the named features
 // (all if none). nil if there's nothing to learn from.
 func Fit(samples []Sample, now time.Time, features ...string) *Model {
+	return fitFrom(samples, now, nil, features)
+}
+
+// fitFrom starts from the weights of prev, if any: a model from a little
+// earlier is close to the answer.
+func fitFrom(samples []Sample, now time.Time, prev *Model, features []string) *Model {
 	use := make([]bool, len(Features))
 	for i, f := range Features {
 		use[i] = len(features) == 0 || slices.Contains(features, f)
 	}
-	var xs [][]float64
-	var ws []float64
-	var ys []float64
+	ws, breaks := seen(samples, now)
 	total := 0.0
-	weights := seen(samples, now)
 	for i, s := range samples {
-		if s.Settled.After(now) {
-			continue
+		if ws[i] > 0 {
+			ws[i] *= math.Exp2(-float64(max(now.Sub(s.At), 0)) / float64(halfLife))
+			total += ws[i]
 		}
-		w := weights[i] * math.Exp2(-float64(max(now.Sub(s.At), 0))/float64(halfLife))
-		xs, ws = append(xs, s.X), append(ws, w)
-		ys = append(ys, truth(s.Yes))
-		total += w
 	}
 	if total == 0 {
 		return nil
 	}
-	m := &Model{Features: Features, Weights: fit(xs, ys, ws, use), Breaks: total, Trained: now}
-	return m
+	var start []float64
+	if prev != nil {
+		start = prev.Weights
+	}
+	return &Model{Features: Features, Weights: fit(samples, ws, total, use, start), Breaks: breaks, Weight: total, Trained: now}
 }
 
-// fit minimises the weighted log loss plus an L2 penalty, on standardised
+// fit minimises the weighted log loss plus penalties, on standardised
 // features, keeping positive weights at 0 or above: Newton's method, with
 // weights that would turn negative held at 0 while the data pushes them there.
-func fit(xs [][]float64, ys, ws []float64, use []bool) []float64 {
+// Samples of weight 0 don't count; start (weights, optional) is where to begin.
+func fit(samples []Sample, ws []float64, total float64, use []bool, start []float64) []float64 {
 	k := len(Features)
-	total := 0.0
-	for _, w := range ws {
-		total += w
-	}
-	mean, sd := make([]float64, k), make([]float64, k)
-	for i, x := range xs {
-		for j := 1; j < k; j++ {
-			mean[j] += ws[i] * x[j] / total
+	var mean, sd [len(names)]float64
+	for i := range samples {
+		if w := ws[i]; w > 0 {
+			for j := 1; j < k; j++ {
+				mean[j] += w * float64(samples[i].X[j])
+			}
 		}
 	}
-	for i, x := range xs {
-		for j := 1; j < k; j++ {
-			d := x[j] - mean[j]
-			sd[j] += ws[i] * d * d / total
+	for j := range mean {
+		mean[j] /= total
+	}
+	for i := range samples {
+		if w := ws[i]; w > 0 {
+			for j := 1; j < k; j++ {
+				d := float64(samples[i].X[j]) - mean[j]
+				sd[j] += w * d * d
+			}
 		}
 	}
 	active := []int{0}
 	for j := 1; j < k; j++ {
-		sd[j] = math.Sqrt(sd[j])
+		sd[j] = math.Sqrt(sd[j] / total)
 		if use[j] && sd[j] > 1e-9 { // a signal that never changed teaches nothing
 			active = append(active, j)
 		}
 	}
-	// Standardised copies of the active columns.
-	n, a := len(xs), len(active)
-	zs := make([][]float64, n)
-	for i, x := range xs {
-		zs[i] = make([]float64, a)
-		for c, j := range active {
-			zs[i][c] = 1
-			if j > 0 {
-				zs[i][c] = (x[j] - mean[j]) / sd[j]
+	a := len(active)
+	z := make([]float64, a)
+	standardise := func(x *Vec) {
+		z[0] = 1
+		for c := 1; c < a; c++ {
+			j := active[c]
+			z[c] = (float64(x[j]) - mean[j]) / sd[j]
+		}
+	}
+	// About two breaks' worth of doubt per weight, on the weights as they
+	// are: on standardised ones a rare signal, which hardly varies, would get
+	// a large weight cheaply, and larger the more data.
+	lambda := 2 / total
+	pen := make([]float64, a)
+	for c := 1; c < a; c++ {
+		pen[c] = lambda / sq(sd[active[c]])
+	}
+	// The bias as if it had also seen a break with input back and one
+	// without, like the past average: data all one way mustn't make it sure.
+	prior := lambda / 2
+	loss := func(th []float64) float64 {
+		l := 0.0
+		for i := range samples {
+			if ws[i] > 0 {
+				standardise(&samples[i].X)
+				l += ws[i] * logLoss(sigmoid(dot(th, z)), truth(samples[i].Yes))
+			}
+		}
+		l /= total
+		for c := 1; c < a; c++ {
+			l += pen[c] / 2 * th[c] * th[c]
+		}
+		return l + prior*(softplus(th[0])+softplus(-th[0]))
+	}
+	theta := make([]float64, a)
+	if start != nil {
+		theta[0] = start[0]
+		for c, j := range active[1:] {
+			theta[c+1] = start[j] * sd[j]
+			theta[0] += start[j] * mean[j]
+			if positive[j] {
+				theta[c+1] = max(theta[c+1], 0)
 			}
 		}
 	}
-	lambda := 2 / total // about two breaks' worth of doubt per weight
-	loss := func(th []float64) float64 {
-		l := 0.0
-		for i, z := range zs {
-			l += ws[i] * logLoss(sigmoid(dot(th, z)), ys[i]) / total
-		}
-		for c := 1; c < a; c++ {
-			l += lambda / 2 * th[c] * th[c]
-		}
-		return l
-	}
-	theta := make([]float64, a)
 	held := make([]bool, a)
+	grad, hess := make([]float64, a), make([][]float64, a)
+	for c := range hess {
+		hess[c] = make([]float64, a)
+	}
+	next := make([]float64, a)
 	for range 100 {
-		grad, hess := make([]float64, a), make([][]float64, a)
+		clear(grad)
 		for c := range hess {
-			hess[c] = make([]float64, a)
+			clear(hess[c])
 		}
-		for i, z := range zs {
+		for i := range samples {
+			w := ws[i]
+			if w == 0 {
+				continue
+			}
+			standardise(&samples[i].X)
 			p := sigmoid(dot(theta, z))
-			e, v := ws[i]*(p-ys[i])/total, ws[i]*p*(1-p)/total
+			e, v := w*(p-truth(samples[i].Yes)), w*p*(1-p)
 			for c := range a {
 				grad[c] += e * z[c]
+				vz, row := v*z[c], hess[c]
 				for d := c; d < a; d++ {
-					hess[c][d] += v * z[c] * z[d]
+					row[d] += vz * z[d]
 				}
 			}
 		}
+		p0 := sigmoid(theta[0])
 		for c := range a {
-			if c > 0 {
-				grad[c] += lambda * theta[c]
-				hess[c][c] += lambda
+			grad[c] /= total
+			for d := c; d < a; d++ {
+				hess[c][d] /= total
+			}
+			if c == 0 {
+				grad[c] += prior * (2*p0 - 1)
+				hess[c][c] += prior * 2 * p0 * (1 - p0)
+			} else {
+				grad[c] += pen[c] * theta[c]
+				hess[c][c] += pen[c]
 			}
 			for d := range c {
 				hess[c][d] = hess[d][c]
@@ -317,8 +473,7 @@ func fit(xs [][]float64, ys, ws []float64, use []bool) []float64 {
 		}
 		dir := solve(hess, grad, held)
 		// Step back until the loss drops; stop at 0 where a weight must.
-		before, t := loss(theta), 1.0
-		next := make([]float64, a)
+		before, t, better := loss(theta), 1.0, false
 		for range 30 {
 			for c, j := range active {
 				next[c] = theta[c] - t*dir[c]
@@ -326,10 +481,13 @@ func fit(xs [][]float64, ys, ws []float64, use []bool) []float64 {
 					next[c] = 0
 				}
 			}
-			if loss(next) <= before {
+			if better = loss(next) <= before; better {
 				break
 			}
 			t /= 2
+		}
+		if !better {
+			break // no step helps: as good as it gets
 		}
 		moved := 0.0
 		for c := range a {
@@ -349,6 +507,9 @@ func fit(xs [][]float64, ys, ws []float64, use []bool) []float64 {
 	}
 	return w
 }
+
+// softplus is log(1+eˣ), without overflow.
+func softplus(x float64) float64 { return max(x, 0) + math.Log1p(math.Exp(-math.Abs(x))) }
 
 // solve returns h⁻¹g over the variables not held (0 for those held), by
 // Gaussian elimination: h is small and, with the penalty, positive definite.
@@ -410,6 +571,15 @@ func (m *Model) P(x []float64) float64 {
 	s := 0.0
 	for j, w := range m.Weights {
 		s += w * x[j]
+	}
+	return sigmoid(s)
+}
+
+// pv is P of a sample's features.
+func (m *Model) pv(x *Vec) float64 {
+	s := 0.0
+	for j, w := range m.Weights {
+		s += w * float64(x[j])
 	}
 	return sigmoid(s)
 }
