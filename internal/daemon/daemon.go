@@ -160,34 +160,47 @@ func (d *Daemon) recordTick(snap Snapshot) {
 }
 
 // trainLoop retrains the shadow model from the recordings now and then
-// daily, until ctx ends.
+// daily, until ctx ends. Until there is a model, hourly: recording has
+// just been turned on.
 func (d *Daemon) trainLoop(ctx context.Context) {
 	dir, err := RecordDir(d.cfg.System)
 	if err != nil {
 		return
 	}
 	for {
-		var lines []record.Line
-		err := record.Read(dir, func(l record.Line) error { lines = append(lines, l); return nil })
-		if err != nil {
-			d.log.Warn("some recordings can't be read; learning from the rest", "err", err)
-		}
-		if len(lines) > 0 {
-			now := time.Now()
-			m := learn.Fit(learn.Samples(lines, time.Local, d.cfg.Presence.IdleAfter, learn.Horizon), now)
-			d.learnMu.Lock()
-			d.learned = m
-			d.learnMu.Unlock()
-			if m != nil {
-				d.log.Info("learned from the recordings", "breaks", int(m.Breaks))
-			}
-		}
+		m := d.train(dir)
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(24 * time.Hour):
+		case <-time.After(trainEvery(m)):
 		}
 	}
+}
+
+func trainEvery(m *learn.Model) time.Duration {
+	if m == nil {
+		return time.Hour
+	}
+	return 24 * time.Hour
+}
+
+// train learns from the recordings in dir, line by line: they need not fit
+// in memory. The history tells when the machine was asleep or off.
+func (d *Daemon) train(dir string) *learn.Model {
+	b := learn.NewBuilder(time.Local, d.cfg.Presence.IdleAfter, learn.Horizon, learn.Down(d.hist.Transitions()))
+	err := record.Read(dir, func(l record.Line) error { b.Add(l); return nil })
+	if err != nil {
+		d.log.Warn("some recordings can't be read; learning from the rest", "err", err)
+	}
+	samples, _ := b.Finish()
+	m := learn.Fit(samples, time.Now())
+	d.learnMu.Lock()
+	d.learned = m
+	d.learnMu.Unlock()
+	if m != nil {
+		d.log.Info("learned from the recordings", "breaks", m.Breaks)
+	}
+	return m
 }
 
 // Guess is the shadow model's estimate for a source on a break.
@@ -214,7 +227,7 @@ func (d *Daemon) learnedNow(snap Snapshot) *Learned {
 	if m == nil {
 		return nil
 	}
-	out := &Learned{Breaks: m.Breaks, Trained: m.Trained, Enough: m.Breaks >= learn.MinBreaks}
+	out := &Learned{Breaks: float64(m.Breaks), Trained: m.Trained, Enough: m.Breaks >= learn.MinBreaks}
 	for _, s := range snap.Sources {
 		r := s.Reading
 		if r.Source == sense.SourceNone || r.Idle < d.cfg.Presence.IdleAfter || s.Status.State == presence.Active {
